@@ -1,0 +1,127 @@
+//
+const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content;
+
+document.querySelectorAll('.attendance-controls').forEach((controls) => {
+    controls.querySelectorAll('.attendance-button').forEach((button) => {
+        button.addEventListener('click', async () => {
+            const memberId = controls.dataset.memberId;
+            const status = button.dataset.status;
+
+            button.disabled = true;
+
+            try {
+                const response = await fetch(`/members/${memberId}/attendance`, {
+                    method: 'PATCH',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Accept': 'application/json',
+                        'X-CSRF-TOKEN': csrfToken,
+                    },
+                    body: JSON.stringify({ attendance_status: status }),
+                });
+
+                if (!response.ok) {
+                    throw new Error('Unable to save attendance.');
+                }
+
+                window.location.reload();
+            } catch (error) {
+                alert(error.message);
+                button.disabled = false;
+            }
+        });
+    });
+});
+
+const appendValidatedForm = document.querySelector('#append-validated-form');
+const appendConfirmation = document.querySelector('#append-validated-confirmation');
+
+if (appendValidatedForm instanceof HTMLFormElement && appendConfirmation instanceof HTMLDialogElement) {
+    const cancelButton = appendConfirmation.querySelector('[data-cancel-append]');
+    const confirmButton = appendConfirmation.querySelector('[data-confirm-append]');
+
+    appendValidatedForm.addEventListener('submit', (event) => {
+        if (appendValidatedForm.dataset.submitting === 'true') {
+            event.preventDefault();
+            return;
+        }
+
+        if (appendValidatedForm.dataset.confirmed !== 'true') {
+            event.preventDefault();
+            if (!appendConfirmation.open) {
+                appendConfirmation.showModal();
+            }
+            return;
+        }
+
+        appendValidatedForm.dataset.submitting = 'true';
+        appendValidatedForm.querySelectorAll('button').forEach((button) => {
+            button.disabled = true;
+        });
+    });
+
+    cancelButton?.addEventListener('click', () => {
+        appendConfirmation.close();
+        appendValidatedForm.dataset.confirmed = 'false';
+    });
+
+    confirmButton?.addEventListener('click', () => {
+        if (appendValidatedForm.dataset.submitting === 'true') {
+            return;
+        }
+
+        appendValidatedForm.dataset.confirmed = 'true';
+        appendConfirmation.close();
+        appendValidatedForm.requestSubmit();
+    });
+}
+
+const clearSessionForm = document.querySelector('#clear-session-form');
+const clearConfirmation = document.querySelector('#clear-session-confirmation');
+
+if (clearSessionForm instanceof HTMLFormElement && clearConfirmation instanceof HTMLDialogElement) {
+    const confirmationInput = clearSessionForm.querySelector('input[name="confirm_clear"]');
+    const cancelButton = clearConfirmation.querySelector('[data-cancel-clear]');
+    const confirmButton = clearConfirmation.querySelector('[data-confirm-clear]');
+
+    clearSessionForm.addEventListener('submit', (event) => {
+        if (clearSessionForm.dataset.confirmed !== 'true') {
+            event.preventDefault();
+            if (!clearConfirmation.open) {
+                clearConfirmation.showModal();
+            }
+            return;
+        }
+
+        if (clearSessionForm.dataset.submitting === 'true') {
+            event.preventDefault();
+            return;
+        }
+
+        clearSessionForm.dataset.submitting = 'true';
+        clearSessionForm.querySelectorAll('button').forEach((button) => {
+            button.disabled = true;
+        });
+    });
+
+    cancelButton?.addEventListener('click', () => {
+        clearConfirmation.close();
+        clearSessionForm.dataset.confirmed = 'false';
+        if (confirmationInput instanceof HTMLInputElement) {
+            confirmationInput.value = '0';
+        }
+    });
+
+    confirmButton?.addEventListener('click', () => {
+        if (clearSessionForm.dataset.submitting === 'true') {
+            return;
+        }
+
+        clearSessionForm.dataset.confirmed = 'true';
+        if (confirmationInput instanceof HTMLInputElement) {
+            confirmationInput.value = '1';
+        }
+        clearConfirmation.close();
+        clearSessionForm.requestSubmit();
+    });
+}
