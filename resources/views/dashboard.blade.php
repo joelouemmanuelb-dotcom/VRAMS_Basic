@@ -42,6 +42,12 @@
             @endforeach
         </div>
     @endif
+    @if(($importPreviewExpired ?? false) || session('import_preview_expired') || session('import_recovery_message'))
+        <div class="alert error" role="alert">
+            <p>{{ session('import_recovery_message', 'The temporary import preview or staged workbook is no longer available. Upload the original Excel workbook again to restart the import.') }}</p>
+            <a class="button secondary" href="#import-workbooks">Return to import</a>
+        </div>
+    @endif
 
     <section class="session-actions" aria-label="Attendance session actions">
         @if($activeSession)
@@ -53,6 +59,7 @@
         <form id="clear-session-form" action="{{ route('attendance.clear') }}" method="POST">
             @csrf
             <input type="hidden" name="confirm_clear" value="0">
+            <input type="hidden" name="clear_token" value="{{ $clearConfirmationToken }}">
             <button type="submit" class="button danger">Clear session and member register</button>
         </form>
     </section>
@@ -73,7 +80,7 @@
         </div>
     </dialog>
 
-    <section class="import-grid" aria-label="Excel imports">
+    <section id="import-workbooks" class="import-grid" aria-label="Excel imports">
         <form class="import-card" action="{{ route('imports.inspect') }}" method="POST" enctype="multipart/form-data">
             @csrf
             <h2>Append Members</h2>

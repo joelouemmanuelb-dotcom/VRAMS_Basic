@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Exceptions\InvalidMemberImportPreview;
 use App\Models\Member;
 use Generator;
 use Illuminate\Support\Facades\File;
@@ -13,6 +14,8 @@ use RuntimeException;
 class MemberImportPreviewStore
 {
     private const DIRECTORY = 'app/private/member-imports';
+
+    private const LIFETIME_HOURS = 2;
 
     /**
      * @return array{hash: string, existing_matches: int, changed: int, identical: int, new: int, invalid: int, worksheet_duplicates: int}
@@ -77,7 +80,7 @@ class MemberImportPreviewStore
                 }
             }
             if (! feof($input)) {
-                throw new RuntimeException('Unable to read the temporary import preview.');
+                throw new InvalidMemberImportPreview('The temporary import preview cannot be read.');
             }
             if ($pending !== []) {
                 $this->writeClassifiedBatch(
@@ -165,18 +168,231 @@ class MemberImportPreviewStore
         return new MemberImportPreviewWriter($token, dirname($path), $measurePerformance, $timingContext);
     }
 
+    public function hasPreview(string $token): bool
+    {
+        return $this->isValidToken($token)
+            && $this->isFreshFile($this->path($token));
+    }
+
+    public function hasStagedWorkbook(string $token): bool
+    {
+        return $this->isValidToken($token)
+            && $this->isFreshFile($this->stagedPath($token));
+    }
+
+    public function validateStagedWorkbook(string $token, string $expectedHash): void
+    {
+        if (! preg_match('/^[a-f0-9]{64}$/i', $expectedHash)) {
+            throw new InvalidMemberImportPreview('The staged workbook metadata is incomplete.');
+        }
+
+        $path = $this->stagedPath($token);
+        $this->assertFreshFile($path);
+        $actualHash = hash_file('sha256', $path);
+        if (! is_string($actualHash) || ! hash_equals($expectedHash, $actualHash)) {
+            throw new InvalidMemberImportPreview('The staged workbook has changed.');
+        }
+    }
+
+    public function validatePreview(array $preview, ?string $expectedMode = null): void
+    {
+        $token = $preview['token'] ?? null;
+        $hash = $preview['hash'] ?? null;
+        $mode = $preview['mode'] ?? null;
+        $totalRecords = $preview['total_records'] ?? null;
+        $validRecords = $preview['valid_records'] ?? null;
+        $invalidRecords = $preview['invalid_records'] ?? null;
+        $errors = $preview['errors'] ?? null;
+        $duplicateMemberIds = $preview['duplicate_member_ids'] ?? null;
+        $duplicateMemberIdCount = $preview['duplicate_member_id_count'] ?? null;
+        $duplicateRecords = $preview['duplicate_records'] ?? null;
+
+        if (! is_string($token)
+            || ! $this->isValidToken($token)
+            || ! is_string($hash)
+            || ! preg_match('/^[a-f0-9]{64}$/i', $hash)
+            || ! in_array($mode, ['append', 'replace'], true)
+            || ($expectedMode !== null && $mode !== $expectedMode)
+            || ($preview['complete'] ?? false) !== true
+            || ! is_int($totalRecords)
+            || $totalRecords < 0
+            || ! is_int($validRecords)
+            || $validRecords < 0
+            || ! is_int($invalidRecords)
+            || $invalidRecords < 0
+            || $validRecords + $invalidRecords !== $totalRecords
+            || ! is_array($errors)
+            || ! array_is_list($errors)
+            || ! $this->isStringList($errors)
+            || ! is_array($duplicateMemberIds)
+            || ! array_is_list($duplicateMemberIds)
+            || ! $this->isStringList($duplicateMemberIds)
+            || ! is_int($duplicateMemberIdCount)
+            || $duplicateMemberIdCount < 0
+            || ! is_int($duplicateRecords)
+            || $duplicateRecords < 0
+            || ! is_bool($preview['can_commit'] ?? null)
+            || ! is_string($preview['worksheet_name'] ?? null)
+            || ! is_int($preview['header_row'] ?? null)
+            || $preview['header_row'] < 1
+            || ! is_int($preview['chunk_size'] ?? null)
+            || $preview['chunk_size'] < 1
+            || ! is_int($preview['chunk_count'] ?? null)
+            || $preview['chunk_count'] < 0
+            || ! is_int($preview['existing_match_count'] ?? null)
+            || ! is_int($preview['changed_existing_count'] ?? null)
+            || ! is_int($preview['identical_existing_count'] ?? null)
+            || ! is_int($preview['new_member_count'] ?? null)) {
+            throw new InvalidMemberImportPreview('The import preview metadata is incomplete or invalid.');
+        }
+
+        foreach ([
+            $preview['existing_match_count'],
+            $preview['changed_existing_count'],
+            $preview['identical_existing_count'],
+            $preview['new_member_count'],
+        ] as $count) {
+            if ($count < 0) {
+                throw new InvalidMemberImportPreview('The import preview metadata contains invalid counts.');
+            }
+        }
+
+        $appendValidatedCompleted = $preview['append_validated_completed'] ?? false;
+        if (! is_bool($appendValidatedCompleted)
+            || ($mode === 'replace' && $appendValidatedCompleted)) {
+            throw new InvalidMemberImportPreview('The import preview completion metadata is invalid.');
+        }
+
+        if ($appendValidatedCompleted) {
+            $summary = $preview['append_validated_summary'] ?? null;
+            $summaryKeys = [
+                'new_members_added',
+                'identical_records_skipped',
+                'changed_duplicates_skipped',
+                'invalid_records_skipped',
+                'worksheet_duplicates_skipped',
+            ];
+            if (! is_array($summary)
+                || ! $this->hasExactKeys($summary, $summaryKeys)) {
+                throw new InvalidMemberImportPreview('The completed append summary is incomplete.');
+            }
+            foreach ($summary as $count) {
+                if (! is_int($count) || $count < 0) {
+                    throw new InvalidMemberImportPreview('The completed append summary is invalid.');
+                }
+            }
+        } elseif (array_key_exists('append_validated_summary', $preview)) {
+            throw new InvalidMemberImportPreview('The import preview summary metadata is inconsistent.');
+        }
+
+        if ($mode === 'replace') {
+            if (! is_int($preview['existing_count'] ?? null)
+                || $preview['existing_count'] < 0
+                || $preview['existing_match_count'] !== 0
+                || $preview['changed_existing_count'] !== 0
+                || $preview['identical_existing_count'] !== 0
+                || $preview['new_member_count'] !== $validRecords) {
+                throw new InvalidMemberImportPreview('The replacement preview metadata is inconsistent.');
+            }
+        } elseif (($preview['existing_count'] ?? null) !== null) {
+            throw new InvalidMemberImportPreview('The append preview metadata is inconsistent.');
+        }
+
+        $path = $this->path($token);
+        $this->assertFreshFile($path);
+        $handle = fopen($path, 'rb');
+        if ($handle === false) {
+            throw new InvalidMemberImportPreview('The temporary import preview cannot be read.');
+        }
+
+        $hashContext = hash_init('sha256');
+        $actualCount = 0;
+        $actualValidRecords = 0;
+        $actualDuplicateRecords = 0;
+        $actualDuplicateIds = [];
+        $classificationCounts = [
+            'new' => 0,
+            'identical' => 0,
+            'changed' => 0,
+            'invalid' => 0,
+            'worksheet_duplicate' => 0,
+        ];
+
+        try {
+            while (($line = fgets($handle)) !== false) {
+                hash_update($hashContext, $line);
+                $row = $this->decodeRow($line);
+                $this->validatePreviewRow($row, $mode);
+                $actualCount++;
+                if ($row['issues'] === []) {
+                    $actualValidRecords++;
+                }
+                if ($row['workbook_duplicate']) {
+                    $actualDuplicateRecords++;
+                    $actualDuplicateIds['member_id:'.$row['member_id']] = $row['member_id'];
+                }
+                if ($mode === 'append') {
+                    $classificationCounts[$row['classification']]++;
+                }
+            }
+
+            if (! feof($handle)) {
+                throw new InvalidMemberImportPreview('The temporary import preview is incomplete.');
+            }
+        } finally {
+            fclose($handle);
+        }
+
+        $actualHash = hash_final($hashContext);
+        if (! hash_equals($hash, $actualHash)
+            || $actualCount !== $totalRecords
+            || $actualValidRecords !== $validRecords
+            || $actualDuplicateRecords !== $duplicateRecords
+            || count($actualDuplicateIds) !== $duplicateMemberIdCount
+            || array_slice(array_values($actualDuplicateIds), 0, 20) !== $duplicateMemberIds
+            || $preview['can_commit'] !== ($invalidRecords === 0 && $errors === [])) {
+            throw new InvalidMemberImportPreview('The temporary import preview is incomplete or has changed.');
+        }
+
+        if ($mode === 'append'
+            && ($preview['new_member_count'] !== $classificationCounts['new']
+                || $preview['identical_existing_count'] !== $classificationCounts['identical']
+                || $preview['changed_existing_count'] !== $classificationCounts['changed']
+                || $preview['existing_match_count'] !== $classificationCounts['identical'] + $classificationCounts['changed']
+                || $validRecords !== $classificationCounts['new'] + $classificationCounts['identical'] + $classificationCounts['changed']
+                || $invalidRecords !== $classificationCounts['invalid'] + $classificationCounts['worksheet_duplicate'])) {
+            throw new InvalidMemberImportPreview('The append preview metadata does not match its rows.');
+        }
+    }
+
+    public function deleteStagedWorkbook(string $token): void
+    {
+        if (! $this->isValidToken($token)) {
+            return;
+        }
+
+        $path = $this->stagedPath($token);
+        if (is_file($path) && ! File::delete($path)) {
+            throw new RuntimeException('Unable to remove a temporary member-import workbook.');
+        }
+    }
+
     /**
      * @return array{items: array<int, array<string, mixed>>, total: int, available: bool}
      */
     public function page(string $token, string $search, int $page, int $perPage): array
     {
         $path = $this->path($token);
-        if (! is_file($path)) {
+        if (! $this->isFreshFile($path)) {
             return ['items' => [], 'total' => 0, 'available' => false];
         }
 
         $handle = fopen($path, 'rb');
         if ($handle === false) {
+            if (! is_file($path)) {
+                return ['items' => [], 'total' => 0, 'available' => false];
+            }
+
             throw new RuntimeException('Unable to read the temporary import preview.');
         }
 
@@ -211,15 +427,11 @@ class MemberImportPreviewStore
     public function records(string $token): array
     {
         $path = $this->path($token);
-        if (! is_file($path)) {
-            throw ValidationException::withMessages([
-                'token' => 'The import preview expired. Please inspect the workbook again.',
-            ]);
-        }
+        $this->assertFreshFile($path);
 
         $handle = fopen($path, 'rb');
         if ($handle === false) {
-            throw new RuntimeException('Unable to read the temporary import preview.');
+            throw new InvalidMemberImportPreview('The temporary import preview cannot be read.');
         }
 
         $records = [];
@@ -252,9 +464,7 @@ class MemberImportPreviewStore
 
         $this->assertHash($token, $expectedHash);
         if ($count === 0 || $count !== $expectedCount) {
-            throw ValidationException::withMessages([
-                'token' => 'The completed preview does not match its validated record count. Please inspect the workbook again.',
-            ]);
+            throw new InvalidMemberImportPreview('The completed preview does not match its validated record count.');
         }
 
         return $count;
@@ -262,6 +472,7 @@ class MemberImportPreviewStore
 
     public function validateReplacementForCommit(string $token, string $expectedHash, int $expectedCount): int
     {
+        $this->assertFreshFile($this->path($token));
         $hashContext = hash_init('sha256');
         $count = 0;
 
@@ -270,14 +481,12 @@ class MemberImportPreviewStore
         }
 
         if (! hash_equals($expectedHash, hash_final($hashContext))) {
-            throw ValidationException::withMessages([
-                'token' => 'The import preview changed or expired. Please inspect the workbook again.',
-            ]);
+            throw new InvalidMemberImportPreview('The import preview changed or expired.');
         }
 
         if ($count === 0 || $count !== $expectedCount) {
             throw ValidationException::withMessages([
-                'token' => 'The completed preview does not match its validated record count. Please inspect the workbook again.',
+                'token' => 'The completed preview does not match its validated record count.',
             ]);
         }
 
@@ -295,9 +504,7 @@ class MemberImportPreviewStore
 
         $this->assertHash($token, $expectedHash);
         if ($count === 0 || $count !== $expectedCount) {
-            throw ValidationException::withMessages([
-                'token' => 'The completed preview does not match its validated record count. Please inspect the workbook again.',
-            ]);
+            throw new InvalidMemberImportPreview('The completed preview does not match its validated record count.');
         }
 
         return $count;
@@ -388,15 +595,11 @@ class MemberImportPreviewStore
         }
 
         if (! hash_equals($expectedHash, hash_final($hashContext))) {
-            throw ValidationException::withMessages([
-                'token' => 'The import preview changed or expired. Please inspect the workbook again.',
-            ]);
+            throw new InvalidMemberImportPreview('The import preview changed or expired.');
         }
 
         if ($count === 0 || $count !== $expectedCount) {
-            throw ValidationException::withMessages([
-                'token' => 'The completed preview does not match its validated record count. Please inspect the workbook again.',
-            ]);
+            throw new InvalidMemberImportPreview('The completed preview does not match its validated record count.');
         }
 
         $this->assertHash($token, $expectedHash);
@@ -404,11 +607,11 @@ class MemberImportPreviewStore
 
     public function assertHash(string $token, string $expectedHash): void
     {
-        $actualHash = $this->hash($token);
+        $path = $this->path($token);
+        $this->assertFreshFile($path);
+        $actualHash = hash_file('sha256', $path);
         if (! is_string($actualHash) || ! hash_equals($expectedHash, $actualHash)) {
-            throw ValidationException::withMessages([
-                'token' => 'The import preview changed or expired. Please inspect the workbook again.',
-            ]);
+            throw new InvalidMemberImportPreview('The import preview changed or expired.');
         }
     }
 
@@ -418,15 +621,11 @@ class MemberImportPreviewStore
     public function issues(string $token): array
     {
         $path = $this->path($token);
-        if (! is_file($path)) {
-            throw ValidationException::withMessages([
-                'token' => 'The import preview expired. Please inspect the workbook again.',
-            ]);
-        }
+        $this->assertFreshFile($path);
 
         $handle = fopen($path, 'rb');
         if ($handle === false) {
-            throw new RuntimeException('Unable to read the temporary import preview.');
+            throw new InvalidMemberImportPreview('The temporary import preview cannot be read.');
         }
 
         $issues = [];
@@ -444,7 +643,7 @@ class MemberImportPreviewStore
     public function hash(string $token): ?string
     {
         $path = $this->path($token);
-        if (! is_file($path)) {
+        if (! $this->isFreshFile($path)) {
             return null;
         }
 
@@ -483,7 +682,7 @@ class MemberImportPreviewStore
             return;
         }
 
-        $expiry = now()->subHours(2)->getTimestamp();
+        $expiry = now()->subHours(self::LIFETIME_HOURS)->getTimestamp();
         foreach (File::files($directory) as $file) {
             if (! preg_match('/^[a-f0-9-]{36}\.(xlsx|jsonl(?:\.(?:partial|finalizing|classifying))?|sqlite(?:-(?:journal|wal|shm))?)$/i', $file->getFilename())) {
                 continue;
@@ -497,7 +696,7 @@ class MemberImportPreviewStore
 
     private function path(string $token): string
     {
-        if (! preg_match('/^[a-f0-9-]{36}$/i', $token)) {
+        if (! $this->isValidToken($token)) {
             throw ValidationException::withMessages([
                 'token' => 'The import preview is invalid. Please inspect the workbook again.',
             ]);
@@ -506,25 +705,221 @@ class MemberImportPreviewStore
         return storage_path(self::DIRECTORY.'/'.$token.'.jsonl');
     }
 
+    private function stagedPath(string $token): string
+    {
+        if (! $this->isValidToken($token)) {
+            throw new InvalidMemberImportPreview('The staged workbook token is invalid.');
+        }
+
+        return storage_path(self::DIRECTORY.'/'.$token.'.xlsx');
+    }
+
+    private function isFreshFile(string $path): bool
+    {
+        clearstatcache(true, $path);
+        $modifiedAt = is_file($path) ? filemtime($path) : false;
+
+        return is_int($modifiedAt)
+            && $modifiedAt >= now()->subHours(self::LIFETIME_HOURS)->getTimestamp();
+    }
+
+    private function assertFreshFile(string $path): void
+    {
+        if (! $this->isFreshFile($path)) {
+            throw new InvalidMemberImportPreview('The temporary import file is missing or expired.');
+        }
+    }
+
+    private function isValidToken(string $token): bool
+    {
+        return preg_match('/^[a-f0-9-]{36}$/i', $token) === 1;
+    }
+
     /**
      * @return array<string, mixed>
      */
     private function decodeRow(string $line): array
     {
+        if (! str_ends_with($line, PHP_EOL)) {
+            throw new InvalidMemberImportPreview('The temporary import preview is incomplete.');
+        }
+
         try {
             $row = json_decode($line, true, 512, JSON_THROW_ON_ERROR);
         } catch (JsonException) {
-            throw new RuntimeException('The temporary import preview could not be read.');
+            throw new InvalidMemberImportPreview('The temporary import preview contains invalid JSON.');
         }
 
         if (! is_array($row)
             || ! isset($row['issues'], $row['record'])
             || ! is_array($row['issues'])
             || ! is_array($row['record'])) {
-            throw new RuntimeException('The temporary import preview contains invalid data.');
+            throw new InvalidMemberImportPreview('The temporary import preview contains invalid data.');
         }
 
         return $row;
+    }
+
+    /**
+     * @param  array<string, mixed>  $row
+     */
+    private function validatePreviewRow(array $row, string $mode): void
+    {
+        $fields = [
+            'excel_row',
+            'record_number',
+            'member_id',
+            'name',
+            'status',
+            'room_number',
+            'remarks',
+            'issues',
+            'record',
+            'workbook_duplicate',
+        ];
+        if ($mode === 'append') {
+            array_push($fields, 'classification', 'existing_record', 'changed_fields');
+        }
+        $rowFields = array_keys($row);
+        sort($fields);
+        sort($rowFields);
+
+        $record = $row['record'] ?? null;
+        if ($fields !== $rowFields
+            || ! is_int($row['excel_row'] ?? null)
+            || $row['excel_row'] < 1
+            || ! is_string($row['record_number'] ?? null)
+            || ! is_string($row['member_id'] ?? null)
+            || ! is_string($row['name'] ?? null)
+            || ! is_string($row['status'] ?? null)
+            || ! $this->isNullableString($row['room_number'] ?? null)
+            || ! $this->isNullableString($row['remarks'] ?? null)
+            || ! is_array($row['issues'] ?? null)
+            || ! array_is_list($row['issues'])
+            || ! $this->isStringList($row['issues'])
+            || ! is_bool($row['workbook_duplicate'] ?? null)
+            || ! is_array($record)
+            || ! $this->hasExactKeys($record, [
+                'record_number',
+                'member_id',
+                'name',
+                'status',
+                'room_number',
+                'remarks',
+            ])
+            || ! is_int($record['record_number'] ?? null)
+            || ! is_string($record['member_id'] ?? null)
+            || ! is_string($record['name'] ?? null)
+            || ! is_string($record['status'] ?? null)
+            || ! $this->isNullableString($record['room_number'] ?? null)
+            || ! $this->isNullableString($record['remarks'] ?? null)
+            || $record['record_number'] !== (int) $row['record_number']
+            || $record['member_id'] !== $row['member_id']
+            || $record['name'] !== $row['name']
+            || $record['status'] !== $row['status']
+            || $record['room_number'] !== $row['room_number']
+            || $record['remarks'] !== $row['remarks']) {
+            throw new InvalidMemberImportPreview('The temporary import preview contains an unexpected row structure.');
+        }
+
+        if ($row['workbook_duplicate'] && $row['issues'] === []) {
+            throw new InvalidMemberImportPreview('The temporary import preview has inconsistent duplicate data.');
+        }
+
+        if ($mode !== 'append') {
+            return;
+        }
+
+        $classification = $row['classification'] ?? null;
+        $existingRecord = $row['existing_record'] ?? null;
+        $changedFields = $row['changed_fields'] ?? null;
+        if (! in_array($classification, ['new', 'identical', 'changed', 'invalid', 'worksheet_duplicate'], true)
+            || ! is_array($changedFields)
+            || ! array_is_list($changedFields)
+            || ! $this->isStringList($changedFields)) {
+            throw new InvalidMemberImportPreview('The append preview contains invalid classification data.');
+        }
+
+        if (in_array($classification, ['changed', 'identical'], true)) {
+            if (! is_array($existingRecord)
+                || ! $this->hasExactKeys($existingRecord, [
+                    'record_number',
+                    'member_id',
+                    'name',
+                    'status',
+                    'room_number',
+                    'remarks',
+                ])
+                || ! is_int($existingRecord['record_number'] ?? null)
+                || ! is_string($existingRecord['member_id'] ?? null)
+                || ! is_string($existingRecord['name'] ?? null)
+                || ! is_string($existingRecord['status'] ?? null)
+                || ! $this->isNullableString($existingRecord['room_number'] ?? null)
+                || ! $this->isNullableString($existingRecord['remarks'] ?? null)
+                || $existingRecord['member_id'] !== $row['member_id']) {
+                throw new InvalidMemberImportPreview('The append preview has an invalid existing-record snapshot.');
+            }
+
+            $expectedChangedFields = [];
+            foreach (['record_number', 'member_id', 'name', 'status', 'room_number', 'remarks'] as $field) {
+                if ($existingRecord[$field] !== $record[$field]) {
+                    $expectedChangedFields[] = $field;
+                }
+            }
+            if ($expectedChangedFields !== $changedFields
+                || ($classification === 'changed') !== ($changedFields !== [])) {
+                throw new InvalidMemberImportPreview('The append preview has inconsistent changed-field data.');
+            }
+        } elseif ($existingRecord !== null || $changedFields !== []) {
+            throw new InvalidMemberImportPreview('The append preview has unexpected existing-record data.');
+        }
+
+        $validImportedValues = $record['record_number'] > 0
+            && $record['member_id'] !== ''
+            && trim($record['name']) !== ''
+            && in_array($record['status'], ['MIGS', 'Non-MIGS'], true);
+        $validClassification = match ($classification) {
+            'worksheet_duplicate' => $row['workbook_duplicate'] && $row['issues'] !== [],
+            'invalid' => ! $row['workbook_duplicate'] && $row['issues'] !== [],
+            'new', 'identical', 'changed' => ! $row['workbook_duplicate']
+                && $row['issues'] === []
+                && $validImportedValues,
+        };
+        if (! $validClassification) {
+            throw new InvalidMemberImportPreview('The append preview classification does not match its row.');
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $value
+     * @param  array<int, string>  $keys
+     */
+    private function hasExactKeys(array $value, array $keys): bool
+    {
+        $actualKeys = array_keys($value);
+        sort($actualKeys);
+        sort($keys);
+
+        return $actualKeys === $keys;
+    }
+
+    private function isNullableString(mixed $value): bool
+    {
+        return $value === null || is_string($value);
+    }
+
+    /**
+     * @param  array<mixed>  $values
+     */
+    private function isStringList(array $values): bool
+    {
+        foreach ($values as $value) {
+            if (! is_string($value)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -630,21 +1025,17 @@ class MemberImportPreviewStore
     private function commitRowsIncludingInvalid(string $token): Generator
     {
         $path = $this->path($token);
-        if (! is_file($path)) {
-            throw ValidationException::withMessages([
-                'token' => 'The import preview expired. Please inspect the workbook again.',
-            ]);
-        }
+        $this->assertFreshFile($path);
         $handle = fopen($path, 'rb');
         if ($handle === false) {
-            throw new RuntimeException('Unable to read the temporary import preview.');
+            throw new InvalidMemberImportPreview('The temporary import preview cannot be read.');
         }
         try {
             while (($line = fgets($handle)) !== false) {
                 yield $this->decodeRow($line);
             }
             if (! feof($handle)) {
-                throw new RuntimeException('Unable to read the temporary import preview.');
+                throw new InvalidMemberImportPreview('The temporary import preview is incomplete.');
             }
         } finally {
             fclose($handle);
@@ -698,9 +1089,7 @@ class MemberImportPreviewStore
                 ['new', 'identical', 'changed', 'invalid', 'worksheet_duplicate'],
                 true,
             )) {
-                throw ValidationException::withMessages([
-                    'token' => 'The preview contains an invalid append record. Please inspect the workbook again.',
-                ]);
+                throw new InvalidMemberImportPreview('The preview contains an invalid append record.');
             }
 
             $workbookDuplicate = ($row['workbook_duplicate'] ?? false) === true;
@@ -714,9 +1103,7 @@ class MemberImportPreviewStore
                 default => ! $workbookDuplicate && $row['issues'] === [] && $validImportedValues,
             };
             if (! $validClassification) {
-                throw ValidationException::withMessages([
-                    'token' => 'The preview classification is inconsistent. Please inspect the workbook again.',
-                ]);
+                throw new InvalidMemberImportPreview('The preview classification is inconsistent.');
             }
 
             yield $row;
@@ -729,15 +1116,11 @@ class MemberImportPreviewStore
     private function commitRows(string $token, ?\HashContext $hashContext = null): Generator
     {
         $path = $this->path($token);
-        if (! is_file($path)) {
-            throw ValidationException::withMessages([
-                'token' => 'The import preview expired. Please inspect the workbook again.',
-            ]);
-        }
+        $this->assertFreshFile($path);
 
         $handle = fopen($path, 'rb');
         if ($handle === false) {
-            throw new RuntimeException('Unable to read the temporary import preview.');
+            throw new InvalidMemberImportPreview('The temporary import preview cannot be read.');
         }
 
         try {
@@ -783,7 +1166,7 @@ class MemberImportPreviewStore
             }
 
             if (! feof($handle)) {
-                throw new RuntimeException('Unable to read the temporary import preview.');
+                throw new InvalidMemberImportPreview('The temporary import preview is incomplete.');
             }
         } finally {
             fclose($handle);

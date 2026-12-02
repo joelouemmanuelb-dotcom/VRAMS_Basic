@@ -2,20 +2,30 @@
 
 namespace App\Http\Controllers;
 
+use App\Exceptions\InvalidMemberImportPreview;
 use App\Models\AttendanceRecord;
 use App\Models\AttendanceSession;
 use App\Models\Member;
+use App\Services\MemberImportOperationStore;
 use App\Services\MemberImportPreviewStore;
+use App\Services\MemberRegisterStateStore;
 use Illuminate\Http\Request;
 use Illuminate\Pagination\LengthAwarePaginator;
 
 class DashboardController extends Controller
 {
-    public function __construct(private MemberImportPreviewStore $previewStore) {}
+    public function __construct(
+        private MemberImportPreviewStore $previewStore,
+        private MemberImportOperationStore $operationStore,
+        private MemberRegisterStateStore $registerState,
+    ) {}
 
     public function index(Request $request)
     {
         $this->previewStore->cleanupExpired();
+        $clearConfirmationToken = $this->operationStore->issueClearConfirmation(
+            $this->registerState->currentVersion(),
+        );
         $session = AttendanceSession::where('is_active', true)->first();
 
         $baseQuery = Member::query();
@@ -93,61 +103,143 @@ class DashboardController extends Controller
         ];
 
         if ($session) {
-            $attendanceBase = AttendanceRecord::query()
+            $attendanceStats = AttendanceRecord::query()
                 ->join('members', 'members.id', '=', 'attendance_records.member_id')
-                ->where('attendance_records.attendance_session_id', $session->id);
+                ->where('attendance_records.attendance_session_id', $session->id)
+                ->selectRaw(
+                    'COUNT(CASE WHEN attendance_records.attendance_status = ? THEN 1 END) AS present,
+                    COUNT(CASE WHEN attendance_records.attendance_status = ? THEN 1 END) AS absent,
+                    COUNT(CASE WHEN members.status = ? AND attendance_records.attendance_status = ? THEN 1 END) AS present_migs,
+                    COUNT(CASE WHEN members.status = ? AND attendance_records.attendance_status = ? THEN 1 END) AS absent_migs,
+                    COUNT(CASE WHEN members.status = ? AND attendance_records.attendance_status = ? THEN 1 END) AS present_non_migs,
+                    COUNT(CASE WHEN members.status = ? AND attendance_records.attendance_status = ? THEN 1 END) AS absent_non_migs',
+                    [
+                        'present',
+                        'absent',
+                        'MIGS',
+                        'present',
+                        'MIGS',
+                        'absent',
+                        'Non-MIGS',
+                        'present',
+                        'Non-MIGS',
+                        'absent',
+                    ],
+                )
+                ->first();
 
-            $stats['present'] = (clone $attendanceBase)->where('attendance_status', 'present')->count();
-            $stats['absent'] = (clone $attendanceBase)->where('attendance_status', 'absent')->count();
-            $stats['present_migs'] = (clone $attendanceBase)->where('members.status', 'MIGS')->where('attendance_status', 'present')->count();
-            $stats['absent_migs'] = (clone $attendanceBase)->where('members.status', 'MIGS')->where('attendance_status', 'absent')->count();
-            $stats['present_non_migs'] = (clone $attendanceBase)->where('members.status', 'Non-MIGS')->where('attendance_status', 'present')->count();
-            $stats['absent_non_migs'] = (clone $attendanceBase)->where('members.status', 'Non-MIGS')->where('attendance_status', 'absent')->count();
+            $stats = [
+                'present' => (int) $attendanceStats->present,
+                'absent' => (int) $attendanceStats->absent,
+                'present_migs' => (int) $attendanceStats->present_migs,
+                'absent_migs' => (int) $attendanceStats->absent_migs,
+                'present_non_migs' => (int) $attendanceStats->present_non_migs,
+                'absent_non_migs' => (int) $attendanceStats->absent_non_migs,
+            ];
         }
 
         $importDiscovery = $request->session()->get('member_import_discovery');
         $importPreview = $request->session()->get('member_import_preview');
         $previewRows = null;
         $previewAvailable = true;
+        $importPreviewExpired = false;
         $duplicateReviewCount = 0;
         $duplicateUnresolvedCount = 0;
         $appendAvailable = false;
         $duplicateDecisions = $request->session()->get('member_import_duplicate_decisions', []);
         $duplicateDecisions = is_array($duplicateDecisions) ? $duplicateDecisions : [];
 
+        if (is_array($importDiscovery)) {
+            $uploadToken = $importDiscovery['upload_token'] ?? null;
+            $discoveryValid = in_array($importDiscovery['mode'] ?? null, ['append', 'replace'], true)
+                && is_array($importDiscovery['candidates'] ?? null)
+                && array_is_list($importDiscovery['candidates'])
+                && is_array($importDiscovery['worksheets'] ?? null)
+                && array_is_list($importDiscovery['worksheets']);
+
+            if ($discoveryValid && count($importDiscovery['candidates']) > 1) {
+                try {
+                    if (! is_string($uploadToken) || ! is_string($importDiscovery['upload_hash'] ?? null)) {
+                        throw new InvalidMemberImportPreview('The worksheet-selection metadata is incomplete.');
+                    }
+                    $this->previewStore->validateStagedWorkbook($uploadToken, $importDiscovery['upload_hash']);
+                } catch (InvalidMemberImportPreview) {
+                    $discoveryValid = false;
+                }
+            } elseif ($discoveryValid && $uploadToken !== null) {
+                $discoveryValid = false;
+            }
+
+            if (! $discoveryValid) {
+                if (is_string($uploadToken)) {
+                    $this->previewStore->deleteStagedWorkbook($uploadToken);
+                }
+                $request->session()->forget('member_import_discovery');
+                $importDiscovery = null;
+                $importPreviewExpired = true;
+            }
+        }
+
         if (is_array($importPreview)) {
-            $perPage = 50;
-            $page = max(1, (int) $request->query('preview_page', 1));
-            $request->session()->put('member_import_preview_page', $page);
-            $previewPage = $this->previewStore->page(
-                $importPreview['token'],
-                (string) $request->session()->get('member_import_preview_search', ''),
-                $page,
-                $perPage,
-            );
-            $previewAvailable = $previewPage['available'];
-            $previewRows = new LengthAwarePaginator(
-                $previewPage['items'],
-                $previewPage['total'],
-                $perPage,
-                $page,
-                [
-                    'path' => route('dashboard'),
-                    'pageName' => 'preview_page',
-                ],
-            );
-            $previewRows->withQueryString();
-            if (($importPreview['mode'] ?? null) === 'append') {
-                $duplicateReviewCount = $this->previewStore->duplicateCount($importPreview['token']);
-                $appendAvailable = ($importPreview['total_records'] ?? 0) > 0
-                    && ($importPreview['errors'] ?? []) === []
-                    && ($importPreview['append_validated_completed'] ?? false) !== true
-                    && $previewAvailable;
-                $resolvedIds = array_filter(
-                    $duplicateDecisions,
-                    static fn ($decision): bool => in_array($decision, ['incoming', 'existing'], true),
+            try {
+                $this->previewStore->validatePreview($importPreview);
+            } catch (InvalidMemberImportPreview) {
+                $this->clearMissingPreview($request, $importPreview['token'] ?? null);
+                $importPreview = null;
+                $previewAvailable = false;
+                $importPreviewExpired = true;
+            }
+        }
+
+        if (is_array($importPreview)) {
+            try {
+                $perPage = 50;
+                $page = max(1, (int) $request->query('preview_page', 1));
+                $request->session()->put('member_import_preview_page', $page);
+                $previewPage = $this->previewStore->page(
+                    $importPreview['token'],
+                    (string) $request->session()->get('member_import_preview_search', ''),
+                    $page,
+                    $perPage,
                 );
-                $duplicateUnresolvedCount = max(0, $duplicateReviewCount - count($resolvedIds));
+                $previewAvailable = $previewPage['available'];
+                if ($previewAvailable) {
+                    $previewRows = new LengthAwarePaginator(
+                        $previewPage['items'],
+                        $previewPage['total'],
+                        $perPage,
+                        $page,
+                        [
+                            'path' => route('dashboard'),
+                            'pageName' => 'preview_page',
+                        ],
+                    );
+                    $previewRows->withQueryString();
+                }
+                if ($importPreview['mode'] === 'append' && $previewAvailable) {
+                    $duplicateReviewCount = $this->previewStore->duplicateCount($importPreview['token']);
+                    $persistedDecisions = $this->operationStore->duplicateDecisions($importPreview['token']);
+                    $duplicateDecisions = array_merge($duplicateDecisions, $persistedDecisions);
+                    $request->session()->put('member_import_duplicate_decisions', $duplicateDecisions);
+                    $appendAvailable = $importPreview['total_records'] > 0
+                        && $importPreview['errors'] === []
+                        && ($importPreview['append_validated_completed'] ?? false) !== true
+                        && $previewAvailable;
+                    $resolvedIds = array_filter(
+                        $duplicateDecisions,
+                        static fn ($decision): bool => in_array($decision, ['incoming', 'existing'], true),
+                    );
+                    $duplicateUnresolvedCount = max(0, $duplicateReviewCount - count($resolvedIds));
+                }
+            } catch (InvalidMemberImportPreview) {
+                $this->clearMissingPreview($request, $importPreview['token']);
+                $importPreview = null;
+                $previewRows = null;
+                $previewAvailable = false;
+                $duplicateReviewCount = 0;
+                $duplicateUnresolvedCount = 0;
+                $appendAvailable = false;
+                $importPreviewExpired = true;
             }
         }
 
@@ -163,6 +255,25 @@ class DashboardController extends Controller
             'duplicateUnresolvedCount' => $duplicateUnresolvedCount,
             'appendAvailable' => $appendAvailable,
             'activeSession' => $session,
+            'importPreviewExpired' => $importPreviewExpired,
+            'clearConfirmationToken' => $clearConfirmationToken,
+        ]);
+    }
+
+    /**
+     * @param  array<string, mixed>  $preview
+     */
+    private function clearMissingPreview(Request $request, mixed $token): void
+    {
+        if (is_string($token)) {
+            $this->previewStore->delete($token);
+        }
+        $request->session()->forget([
+            'member_import_preview',
+            'member_import_preview_search',
+            'member_import_preview_page',
+            'member_import_duplicate_decisions',
+            'member_import_duplicate_index',
         ]);
     }
 }

@@ -2,6 +2,9 @@
 
 namespace App\Services;
 
+use App\Exceptions\DuplicateReviewConflict;
+use App\Exceptions\ImportOperationAlreadyCompleted;
+use App\Exceptions\InvalidMemberImportPreview;
 use App\Imports\MembersWorkbookImport;
 use App\Imports\MemberWorkbookScanner;
 use App\Models\AttendanceRecord;
@@ -31,6 +34,8 @@ class MemberImportService
     public function __construct(
         private MemberWorkbookScanner $scanner,
         private MemberImportPreviewStore $previewStore,
+        private MemberImportOperationStore $operationStore,
+        private MemberRegisterStateStore $registerState,
     ) {}
 
     /**
@@ -306,6 +311,7 @@ class MemberImportService
 
         return DB::transaction(function () use ($token, $hash, $recordCount, $batchSize): array {
             $this->previewStore->validateAppendForCommit($token, $hash, $recordCount);
+            $this->registerState->lock();
             $session = AttendanceSession::where('is_active', true)->first();
             $attendanceSessionId = $session?->id;
             $summary = [
@@ -320,6 +326,8 @@ class MemberImportService
                 $attendanceSessionId = $this->appendValidatedRows($rows, $attendanceSessionId, $summary);
             }
 
+            $this->registerState->incrementLocked();
+
             return $summary;
         });
     }
@@ -327,6 +335,66 @@ class MemberImportService
     public function replaceFromPreview(string $token, string $hash, int $recordCount): int
     {
         return $this->commitPreview($token, $hash, $recordCount, true);
+    }
+
+    /**
+     * @param  array<string, mixed>  $duplicate
+     * @return 'resolved'|'already_resolved'|'member_missing'
+     */
+    public function resolveDuplicateFromPreview(
+        string $token,
+        string $expectedHash,
+        array $duplicate,
+        string $decision,
+    ): string {
+        $record = $duplicate['record'] ?? null;
+        $snapshot = $duplicate['existing_record'] ?? null;
+        $memberId = is_array($record) ? ($record['member_id'] ?? null) : null;
+
+        if (! is_array($record)
+            || ! is_array($snapshot)
+            || ! is_string($memberId)
+            || ! in_array($decision, ['incoming', 'existing'], true)) {
+            throw new InvalidMemberImportPreview('The duplicate review data is incomplete.');
+        }
+
+        return DB::transaction(function () use ($token, $expectedHash, $record, $snapshot, $memberId, $decision): string {
+            $this->previewStore->assertHash($token, $expectedHash);
+            $this->registerState->lock();
+            $member = Member::query()
+                ->where('member_id', $memberId)
+                ->lockForUpdate()
+                ->first();
+            if ($member === null) {
+                return 'member_missing';
+            }
+
+            if ($this->operationStore->duplicateDecision($token, $memberId) !== null) {
+                return 'already_resolved';
+            }
+
+            if (! $this->memberMatchesSnapshot($member, $snapshot)) {
+                throw new DuplicateReviewConflict('The member changed after this preview was generated.');
+            }
+
+            if (! $this->operationStore->claimDuplicateDecision($token, $memberId, $decision)) {
+                return 'already_resolved';
+            }
+
+            if ($decision === 'incoming') {
+                $member->fill([
+                    'record_number' => $record['record_number'],
+                    'member_id' => $record['member_id'],
+                    'name' => $record['name'],
+                    'status' => $record['status'],
+                    'room_number' => $record['room_number'],
+                    'remarks' => $record['remarks'],
+                ])->save();
+                $this->registerState->incrementLocked();
+            }
+
+            return 'resolved';
+        });
     }
 
     private function commitPreview(
@@ -358,19 +426,23 @@ class MemberImportService
         ): int {
             $validatedCount = $prevalidatedCount
                 ?? $this->previewStore->validateForCommit($token, $hash, $recordCount);
+            $this->registerState->lock();
 
             if ($replace) {
                 $this->previewStore->assertHash($token, $hash);
+                if (! $this->operationStore->claimReplacement($token)) {
+                    throw new ImportOperationAlreadyCompleted('This replacement has already been completed.');
+                }
             }
 
             $session = AttendanceSession::where('is_active', true)->first();
             $attendanceSessionId = $session?->id;
 
             if ($replace) {
-                if ($attendanceSessionId !== null) {
-                    AttendanceRecord::query()->where('attendance_session_id', $attendanceSessionId)->delete();
-                }
+                AttendanceRecord::query()->delete();
                 Member::query()->delete();
+                AttendanceSession::query()->delete();
+                $attendanceSessionId = null;
             }
 
             $recordBatches = $replace
@@ -386,6 +458,8 @@ class MemberImportService
 
                 $attendanceSessionId = $this->appendRecords($records, $attendanceSessionId, $decisions, $appendAll);
             }
+
+            $this->registerState->incrementLocked();
 
             return $validatedCount;
         });
@@ -597,6 +671,27 @@ class MemberImportService
         DB::table('attendance_records')->insert($attendanceRows);
 
         return $attendanceSessionId;
+    }
+
+    /**
+     * @param  array<string, mixed>  $snapshot
+     */
+    private function memberMatchesSnapshot(Member $member, array $snapshot): bool
+    {
+        foreach ([
+            'record_number' => (int) $member->record_number,
+            'member_id' => (string) $member->member_id,
+            'name' => (string) $member->name,
+            'status' => (string) $member->status,
+            'room_number' => $member->room_number === null ? null : (string) $member->room_number,
+            'remarks' => $member->remarks === null ? null : (string) $member->remarks,
+        ] as $field => $currentValue) {
+            if (! array_key_exists($field, $snapshot) || $snapshot[$field] !== $currentValue) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**

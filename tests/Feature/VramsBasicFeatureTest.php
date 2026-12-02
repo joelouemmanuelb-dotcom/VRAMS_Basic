@@ -9,6 +9,7 @@ use App\Models\Member;
 use App\Services\MemberImportPreviewStore;
 use App\Services\MemberImportService;
 use Carbon\Carbon;
+use Database\Seeders\AttendanceSessionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
@@ -886,6 +887,174 @@ class VramsBasicFeatureTest extends TestCase
         $this->assertSame(0, Member::count());
     }
 
+    public function test_duplicate_decision_does_not_overwrite_a_member_changed_after_preview(): void
+    {
+        $member = Member::create([
+            'record_number' => 1,
+            'member_id' => 'STALE-DUPLICATE',
+            'name' => 'Snapshot Name',
+            'status' => 'MIGS',
+            'room_number' => 'R1',
+            'remarks' => 'Snapshot remarks',
+        ]);
+        $memberId = $member->id;
+        $attendance = AttendanceRecord::create([
+            'attendance_session_id' => $this->activeSession->id,
+            'member_id' => $member->id,
+            'attendance_status' => 'present',
+        ]);
+
+        $this->inspectWorkbook($this->makeWorkbook([
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [2, 'STALE-DUPLICATE', 'Incoming Name', 'Non-MIGS', 'R2', 'Incoming remarks'],
+        ]))->assertRedirect(route('dashboard'));
+        $preview = session('member_import_preview');
+
+        $member->update([
+            'name' => 'Newer database edit',
+            'status' => 'Non-MIGS',
+            'room_number' => 'R3',
+            'remarks' => 'Newer remarks',
+        ]);
+
+        $form = [
+            'token' => $preview['token'],
+            'member_id' => 'STALE-DUPLICATE',
+            'decision' => 'incoming',
+            'index' => 0,
+        ];
+        $this->post(route('imports.duplicates.resolve'), $form)
+            ->assertRedirect(route('dashboard'))
+            ->assertSessionHas('import_recovery_message', 'The member changed after this preview was generated. Upload the workbook again to review the latest record.');
+
+        $member->refresh();
+        $this->assertSame($memberId, $member->id);
+        $this->assertSame('Newer database edit', $member->name);
+        $this->assertSame('R3', $member->room_number);
+        $this->assertSame('Newer remarks', $member->remarks);
+        $this->assertSame($memberId, $attendance->fresh()->member_id);
+        $this->assertSame('present', $attendance->fresh()->attendance_status);
+        $this->assertNull(session('member_import_preview'));
+
+        $this->post(route('imports.duplicates.resolve'), $form)
+            ->assertRedirect(route('dashboard'))
+            ->assertSessionHas('import_preview_expired', true);
+        $this->assertSame('Newer database edit', $member->fresh()->name);
+    }
+
+    public function test_duplicate_decision_replay_cannot_overwrite_a_newer_edit(): void
+    {
+        $member = Member::create([
+            'record_number' => 1,
+            'member_id' => 'DUPLICATE-REPLAY',
+            'name' => 'Snapshot Name',
+            'status' => 'MIGS',
+            'room_number' => null,
+            'remarks' => null,
+        ]);
+        $memberId = $member->id;
+        $attendance = AttendanceRecord::create([
+            'attendance_session_id' => $this->activeSession->id,
+            'member_id' => $member->id,
+            'attendance_status' => 'absent',
+        ]);
+        $this->inspectWorkbook($this->makeWorkbook([
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [2, 'DUPLICATE-REPLAY', 'Incoming Name', 'Non-MIGS', 'R2', 'Incoming remarks'],
+        ]))->assertRedirect(route('dashboard'));
+        $preview = session('member_import_preview');
+        $form = [
+            'token' => $preview['token'],
+            'member_id' => 'DUPLICATE-REPLAY',
+            'decision' => 'incoming',
+            'index' => 0,
+        ];
+
+        $this->post(route('imports.duplicates.resolve'), $form)->assertRedirect(route('dashboard'));
+        $this->assertSame('Incoming Name', $member->fresh()->name);
+
+        $member->update([
+            'name' => 'Newer database edit',
+            'remarks' => 'Keep this edit',
+        ]);
+        session()->forget('member_import_duplicate_decisions');
+
+        $this->post(route('imports.duplicates.resolve'), $form)
+            ->assertRedirect(route('dashboard'))
+            ->assertSessionHas('import_recovery_message', 'This duplicate decision was already recorded. No change was applied from this submission.');
+
+        $member->refresh();
+        $this->assertSame($memberId, $member->id);
+        $this->assertSame('Newer database edit', $member->name);
+        $this->assertSame('Keep this edit', $member->remarks);
+        $this->assertSame($memberId, $attendance->fresh()->member_id);
+        $this->assertSame('absent', $attendance->fresh()->attendance_status);
+        $this->assertSame(1, DB::table('member_import_operations')
+            ->where('preview_token', $preview['token'])
+            ->where('operation', 'duplicate')
+            ->count());
+    }
+
+    public function test_failed_duplicate_update_rolls_back_its_decision_marker_and_can_retry(): void
+    {
+        $member = Member::create([
+            'record_number' => 1,
+            'member_id' => 'DUPLICATE-RETRY',
+            'name' => 'Snapshot Name',
+            'status' => 'MIGS',
+            'room_number' => null,
+            'remarks' => null,
+        ]);
+        $memberId = $member->id;
+        $attendance = AttendanceRecord::create([
+            'attendance_session_id' => $this->activeSession->id,
+            'member_id' => $member->id,
+            'attendance_status' => 'present',
+        ]);
+        $this->inspectWorkbook($this->makeWorkbook([
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [2, 'DUPLICATE-RETRY', 'Incoming Name', 'Non-MIGS', 'R2', 'Incoming remarks'],
+        ]))->assertRedirect(route('dashboard'));
+        $preview = session('member_import_preview');
+        $form = [
+            'token' => $preview['token'],
+            'member_id' => 'DUPLICATE-RETRY',
+            'decision' => 'incoming',
+            'index' => 0,
+        ];
+
+        DB::statement(<<<'SQL'
+            CREATE TRIGGER fail_duplicate_member_update
+            BEFORE UPDATE ON members
+            WHEN OLD.member_id = 'DUPLICATE-RETRY'
+            BEGIN
+                SELECT RAISE(ABORT, 'simulated duplicate update failure');
+            END
+            SQL);
+
+        $this->post(route('imports.duplicates.resolve'), $form)
+            ->assertRedirect(route('dashboard'))
+            ->assertSessionHasErrors('file');
+        $this->assertSame('Snapshot Name', $member->fresh()->name);
+        $this->assertSame(0, DB::table('member_import_operations')
+            ->where('preview_token', $preview['token'])
+            ->where('operation', 'duplicate')
+            ->count());
+
+        DB::statement('DROP TRIGGER fail_duplicate_member_update');
+        $this->post(route('imports.duplicates.resolve'), $form)->assertRedirect(route('dashboard'));
+        $member->refresh();
+        $this->assertSame('Incoming Name', $member->name);
+        $this->assertSame('R2', $member->room_number);
+        $this->assertSame($memberId, $member->id);
+        $this->assertSame($memberId, $attendance->fresh()->member_id);
+        $this->assertSame('present', $attendance->fresh()->attendance_status);
+        $this->assertSame(1, DB::table('member_import_operations')
+            ->where('preview_token', $preview['token'])
+            ->where('operation', 'duplicate')
+            ->count());
+    }
+
     public function test_append_validated_skips_invalid_and_workbook_duplicate_rows(): void
     {
         $this->inspectWorkbook($this->makeWorkbook([
@@ -1168,9 +1337,10 @@ class VramsBasicFeatureTest extends TestCase
 
         $this->post(route('imports.append'), ['token' => $corruptedPreview['token']])
             ->assertRedirect(route('dashboard'))
-            ->assertSessionHasErrors('token');
+            ->assertSessionHas('import_preview_expired', true);
         $this->assertSame(0, Member::count());
-        $this->assertFileExists(storage_path('app/private/member-imports/'.$corruptedPreview['token'].'.jsonl'));
+        $this->assertNull(session('member_import_preview'));
+        $this->assertFileDoesNotExist(storage_path('app/private/member-imports/'.$corruptedPreview['token'].'.jsonl'));
     }
 
     public function test_incomplete_jsonl_preview_cannot_be_committed(): void
@@ -1186,10 +1356,627 @@ class VramsBasicFeatureTest extends TestCase
         $this->assertTrue(rename($completedPath, $partialPath));
         $this->post(route('imports.append'), ['token' => $preview['token']])
             ->assertRedirect(route('dashboard'))
-            ->assertSessionHasErrors('token');
+            ->assertSessionHas('import_preview_expired', true);
 
         $this->assertSame(0, Member::count());
-        $this->assertFileExists($partialPath);
+        $this->assertFileDoesNotExist($partialPath);
+        $this->assertNull(session('member_import_preview'));
+    }
+
+    public function test_dashboard_recovers_from_missing_append_preview_without_clearing_unrelated_state(): void
+    {
+        $this->withSession(['unrelated_state' => 'keep']);
+        $this->inspectWorkbook($this->makeWorkbook([
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [1, 'MISSING-DASHBOARD', 'Preview Member', 'MIGS', null, null],
+        ]))->assertRedirect(route('dashboard'));
+        $preview = session('member_import_preview');
+        $this->previewTokensToClean[] = $preview['token'];
+        $missingPath = storage_path('app/private/member-imports/'.$preview['token'].'.jsonl');
+        $this->assertTrue(File::delete($missingPath));
+
+        $otherWorkbook = $this->makeWorkbook([
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [1, 'OTHER-ID', 'Other member', 'MIGS', null, null],
+        ]);
+        $otherDiscovery = app(MemberImportService::class)->discoverWorksheets($otherWorkbook);
+        $otherPreview = app(MemberImportService::class)->previewWorksheet(
+            $otherWorkbook,
+            $otherDiscovery['candidates'][0],
+            'append',
+        );
+        $this->previewTokensToClean[] = $otherPreview['token'];
+        app(MemberImportPreviewStore::class)->validatePreview($otherPreview);
+        $otherPreviewPath = storage_path('app/private/member-imports/'.$otherPreview['token'].'.jsonl');
+        $otherImportSessionState = [
+            'preview' => $otherPreview,
+            'search' => 'Other member',
+        ];
+        session()->put('other_import_session_state', $otherImportSessionState);
+        session()->put('member_import_preview_search', 'old search');
+        session()->put('member_import_preview_page', 3);
+        session()->put('member_import_duplicate_decisions', ['OTHER-ID' => 'existing']);
+
+        $this->get(route('dashboard', ['preview_page' => 4]))
+            ->assertOk()
+            ->assertSee('The temporary import preview or staged workbook is no longer available.')
+            ->assertSee('Upload the original Excel workbook again')
+            ->assertSee('href="#import-workbooks"', false);
+
+        $this->assertNull(session('member_import_preview'));
+        $this->assertNull(session('member_import_preview_search'));
+        $this->assertNull(session('member_import_preview_page'));
+        $this->assertNull(session('member_import_duplicate_decisions'));
+        $this->assertSame('keep', session('unrelated_state'));
+        $this->assertSame($otherImportSessionState, session('other_import_session_state'));
+        $this->assertFileExists($otherPreviewPath);
+
+        $this->get(route('dashboard'))->assertOk()
+            ->assertDontSee('The temporary import preview or staged workbook is no longer available.');
+    }
+
+    public function test_expired_and_corrupted_preview_recovery_preserves_other_imports(): void
+    {
+        foreach (['expired', 'corrupted'] as $recovery) {
+            $primaryMemberId = 'RECOVERY-'.$recovery;
+            $this->inspectWorkbook($this->makeWorkbook([
+                ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+                [1, $primaryMemberId, 'Primary Preview', 'MIGS', null, null],
+            ]))->assertRedirect(route('dashboard'));
+            $primaryPreview = session('member_import_preview');
+            $this->previewTokensToClean[] = $primaryPreview['token'];
+            $primaryPath = storage_path('app/private/member-imports/'.$primaryPreview['token'].'.jsonl');
+
+            if ($recovery === 'expired') {
+                $this->assertTrue(touch($primaryPath, time() - 7201));
+            } else {
+                $this->assertNotFalse(file_put_contents($primaryPath, '{invalid-json'.PHP_EOL));
+                $primaryPreview['hash'] = hash_file('sha256', $primaryPath);
+                session()->put('member_import_preview', $primaryPreview);
+            }
+
+            $otherStagedWorkbook = $this->makeWorkbookWithSheets([
+                'Other Roster A' => [
+                    ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+                    [1, 'OTHER-STAGED-A-'.$recovery, 'Other A', 'MIGS', null, null],
+                ],
+                'Other Roster B' => [
+                    ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+                    [2, 'OTHER-STAGED-B-'.$recovery, 'Other B', 'MIGS', null, null],
+                ],
+            ]);
+            $otherStagedDiscovery = app(MemberImportService::class)->discoverWorksheets($otherStagedWorkbook);
+            $this->assertCount(2, $otherStagedDiscovery['candidates']);
+
+            $otherStagedToken = (string) Str::uuid();
+            $otherStagedPath = storage_path('app/private/member-imports/'.$otherStagedToken.'.xlsx');
+            File::ensureDirectoryExists(dirname($otherStagedPath));
+            $otherStagedSource = $otherStagedWorkbook->getRealPath();
+            $this->assertIsString($otherStagedSource);
+            $this->assertTrue(File::copy($otherStagedSource, $otherStagedPath));
+            $this->stagedTokensToClean[] = $otherStagedToken;
+            $otherStagedHash = hash_file('sha256', $otherStagedPath);
+            $this->assertIsString($otherStagedHash);
+
+            $otherStagedState = [
+                'mode' => 'append',
+                'candidates' => $otherStagedDiscovery['candidates'],
+                'worksheets' => $otherStagedDiscovery['worksheets'],
+                'message' => null,
+                'upload_token' => $otherStagedToken,
+                'upload_hash' => $otherStagedHash,
+            ];
+            session()->put('member_import_discovery', $otherStagedState);
+
+            $otherValidWorkbook = $this->makeWorkbook([
+                ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+                [1, 'OTHER-VALID-'.$recovery, 'Valid Other Import', 'MIGS', null, null],
+            ]);
+            $otherValidDiscovery = app(MemberImportService::class)->discoverWorksheets($otherValidWorkbook);
+            $otherValidPreview = app(MemberImportService::class)->previewWorksheet(
+                $otherValidWorkbook,
+                $otherValidDiscovery['candidates'][0],
+                'append',
+            );
+            $this->previewTokensToClean[] = $otherValidPreview['token'];
+            app(MemberImportPreviewStore::class)->validatePreview($otherValidPreview);
+
+            $otherImportSessionState = [
+                'preview' => $otherValidPreview,
+                'search' => 'Valid Other Import',
+            ];
+            session()->put('other_import_session_state', $otherImportSessionState);
+            session()->put('member_import_preview_search', 'Primary search');
+            session()->put('member_import_preview_page', 3);
+            session()->put('member_import_duplicate_decisions', [$primaryMemberId => 'incoming']);
+
+            $this->get(route('dashboard'))
+                ->assertOk()
+                ->assertSee('The temporary import preview or staged workbook is no longer available.');
+
+            $this->assertNull(session('member_import_preview'));
+            $this->assertNull(session('member_import_preview_search'));
+            $this->assertNull(session('member_import_preview_page'));
+            $this->assertNull(session('member_import_duplicate_decisions'));
+            $this->assertSame($otherStagedState, session('member_import_discovery'));
+            $this->assertSame($otherImportSessionState, session('other_import_session_state'));
+            $this->assertFileDoesNotExist($primaryPath);
+            $this->assertFileExists($otherStagedPath);
+            app(MemberImportPreviewStore::class)->validateStagedWorkbook($otherStagedToken, $otherStagedHash);
+
+            $otherPreviewPath = storage_path('app/private/member-imports/'.$otherValidPreview['token'].'.jsonl');
+            $this->assertFileExists($otherPreviewPath);
+            app(MemberImportPreviewStore::class)->validatePreview($otherValidPreview);
+            $this->assertSame(1, app(MemberImportService::class)->appendFromPreview(
+                $otherValidPreview['token'],
+                $otherValidPreview['hash'],
+                $otherValidPreview['total_records'],
+            ));
+
+            $this->assertSame(1, Member::where('member_id', 'OTHER-VALID-'.$recovery)->count());
+            $this->assertSame(0, Member::where('member_id', $primaryMemberId)->count());
+        }
+    }
+
+    public function test_duplicate_review_redirects_cleanly_when_preview_file_is_missing(): void
+    {
+        $this->inspectWorkbook($this->makeWorkbook([
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [1, 'MISSING-DUPLICATE', 'Preview Member', 'MIGS', null, null],
+        ]))->assertRedirect(route('dashboard'));
+        $preview = session('member_import_preview');
+        $this->previewTokensToClean[] = $preview['token'];
+        File::delete(storage_path('app/private/member-imports/'.$preview['token'].'.jsonl'));
+
+        $this->get(route('imports.duplicates'))
+            ->assertRedirect(route('dashboard'))
+            ->assertSessionHas('import_preview_expired', true);
+        $this->assertNull(session('member_import_preview'));
+        $this->get(route('imports.duplicates'))->assertRedirect(route('dashboard'));
+    }
+
+    public function test_missing_append_preview_blocks_append_validated_and_append_all(): void
+    {
+        foreach ([
+            ['imports.append', 'MISSING-VALIDATED', []],
+            ['imports.append_all', 'MISSING-ALL', ['confirmed' => '1']],
+        ] as [$route, $memberId, $extra]) {
+            $this->inspectWorkbook($this->makeWorkbook([
+                ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+                [1, $memberId, 'Preview Member', 'MIGS', null, null],
+            ]))->assertRedirect(route('dashboard'));
+            $preview = session('member_import_preview');
+            $this->previewTokensToClean[] = $preview['token'];
+            File::delete(storage_path('app/private/member-imports/'.$preview['token'].'.jsonl'));
+
+            $this->post(route($route), array_merge(['token' => $preview['token']], $extra))
+                ->assertRedirect(route('dashboard'))
+                ->assertSessionHas('import_preview_expired', true);
+            $this->assertSame(0, Member::where('member_id', $memberId)->count());
+        }
+
+        $this->assertSame(0, Member::count());
+    }
+
+    public function test_missing_replacement_preview_does_not_replace_members_or_attendance(): void
+    {
+        $existing = Member::create([
+            'record_number' => 1,
+            'member_id' => 'KEEP-AFTER-MISSING-REPLACE',
+            'name' => 'Existing Member',
+            'status' => 'MIGS',
+            'room_number' => null,
+            'remarks' => null,
+        ]);
+        $attendance = AttendanceRecord::create([
+            'attendance_session_id' => $this->activeSession->id,
+            'member_id' => $existing->id,
+            'attendance_status' => 'present',
+        ]);
+        $this->inspectWorkbook($this->makeWorkbook([
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [2, 'MISSING-REPLACEMENT', 'Replacement Member', 'Non-MIGS', null, null],
+        ]), 'replace')->assertRedirect(route('dashboard'));
+        $preview = session('member_import_preview');
+        $this->previewTokensToClean[] = $preview['token'];
+        File::delete(storage_path('app/private/member-imports/'.$preview['token'].'.jsonl'));
+
+        $this->post(route('imports.replacement.confirm'), ['token' => $preview['token']])
+            ->assertRedirect(route('dashboard'))
+            ->assertSessionHas('import_preview_expired', true);
+
+        $this->assertSame(1, Member::count());
+        $this->assertSame('Existing Member', $existing->fresh()->name);
+        $this->assertSame('present', $attendance->fresh()->attendance_status);
+    }
+
+    public function test_missing_staged_workbook_clears_discovery_and_returns_to_import_dashboard(): void
+    {
+        $this->withSession(['unrelated_state' => 'keep']);
+        $this->inspectWorkbook($this->makeWorkbookWithSheets([
+            'Roster A' => [
+                ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+                [1, 'MISSING-STAGED-A', 'First', 'MIGS', null, null],
+            ],
+            'Roster B' => [
+                ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+                [2, 'MISSING-STAGED-B', 'Second', 'MIGS', null, null],
+            ],
+        ]), 'replace')->assertRedirect(route('dashboard'));
+        $discovery = session('member_import_discovery');
+        $this->stagedTokensToClean[] = $discovery['upload_token'];
+        File::delete(storage_path('app/private/member-imports/'.$discovery['upload_token'].'.xlsx'));
+
+        $this->get(route('dashboard'))->assertOk()
+            ->assertSee('The temporary import preview or staged workbook is no longer available.')
+            ->assertDontSee('Select a worksheet');
+        $this->assertNull(session('member_import_discovery'));
+        $this->assertSame('keep', session('unrelated_state'));
+        $this->assertSame(0, Member::count());
+    }
+
+    public function test_missing_staged_workbook_during_selection_returns_to_dashboard(): void
+    {
+        $this->inspectWorkbook($this->makeWorkbookWithSheets([
+            'Roster A' => [
+                ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+                [1, 'MISSING-SELECTION-A', 'First', 'MIGS', null, null],
+            ],
+            'Roster B' => [
+                ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+                [2, 'MISSING-SELECTION-B', 'Second', 'MIGS', null, null],
+            ],
+        ]))->assertRedirect(route('dashboard'));
+        $discovery = session('member_import_discovery');
+        $this->stagedTokensToClean[] = $discovery['upload_token'];
+        File::delete(storage_path('app/private/member-imports/'.$discovery['upload_token'].'.xlsx'));
+
+        $this->post(route('imports.worksheets.select'), ['candidate' => 0])
+            ->assertRedirect(route('dashboard'))
+            ->assertSessionHas('import_preview_expired', true);
+        $this->assertNull(session('member_import_discovery'));
+        $this->assertNull(session('member_import_preview'));
+        $this->assertSame(0, Member::count());
+    }
+
+    public function test_preview_search_recovers_when_preview_file_is_missing(): void
+    {
+        $this->inspectWorkbook($this->makeWorkbook([
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [1, 'MISSING-SEARCH', 'Preview Member', 'MIGS', null, null],
+        ]))->assertRedirect(route('dashboard'));
+        $preview = session('member_import_preview');
+        $this->previewTokensToClean[] = $preview['token'];
+        File::delete(storage_path('app/private/member-imports/'.$preview['token'].'.jsonl'));
+
+        $this->post(route('imports.preview.search'), ['search' => 'Preview Member'])
+            ->assertRedirect(route('dashboard'));
+        $this->get(route('dashboard'))->assertOk()
+            ->assertSee('The temporary import preview or staged workbook is no longer available.');
+        $this->assertNull(session('member_import_preview'));
+        $this->assertNull(session('member_import_preview_search'));
+    }
+
+    public function test_dashboard_recovers_from_truncated_malformed_and_unexpected_preview_rows(): void
+    {
+        foreach (['truncated', 'invalid_json', 'unexpected_structure'] as $corruption) {
+            $this->inspectWorkbook($this->makeWorkbook([
+                ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+                [1, 'CORRUPT-'.$corruption, 'Preview Member', 'MIGS', null, null],
+            ]))->assertRedirect(route('dashboard'));
+            $preview = session('member_import_preview');
+            $this->previewTokensToClean[] = $preview['token'];
+            $path = storage_path('app/private/member-imports/'.$preview['token'].'.jsonl');
+            $contents = file_get_contents($path);
+            $this->assertIsString($contents);
+
+            if ($corruption === 'truncated') {
+                $contents = substr($contents, 0, -strlen(PHP_EOL));
+            } elseif ($corruption === 'invalid_json') {
+                $contents = '{invalid-json'.PHP_EOL;
+            } else {
+                $row = json_decode($contents, true, 512, JSON_THROW_ON_ERROR);
+                $row['unexpected_field'] = true;
+                $contents = json_encode($row, JSON_THROW_ON_ERROR).PHP_EOL;
+            }
+
+            $this->assertNotFalse(file_put_contents($path, $contents));
+            $preview['hash'] = hash_file('sha256', $path);
+            session()->put('member_import_preview', $preview);
+
+            $this->get(route('dashboard'))
+                ->assertOk()
+                ->assertSee('Upload the original Excel workbook again');
+            $this->assertNull(session('member_import_preview'));
+            $this->assertFileDoesNotExist($path);
+            $this->assertSame(0, Member::count());
+        }
+    }
+
+    public function test_dashboard_recovers_from_incomplete_preview_metadata(): void
+    {
+        $this->inspectWorkbook($this->makeWorkbook([
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [1, 'INCOMPLETE-METADATA', 'Preview Member', 'MIGS', null, null],
+        ]))->assertRedirect(route('dashboard'));
+        $preview = session('member_import_preview');
+        $this->previewTokensToClean[] = $preview['token'];
+        $path = storage_path('app/private/member-imports/'.$preview['token'].'.jsonl');
+        unset($preview['complete']);
+        session()->put('member_import_preview', $preview);
+
+        $this->get(route('dashboard'))
+            ->assertOk()
+            ->assertSee('Upload the original Excel workbook again');
+        $this->assertNull(session('member_import_preview'));
+        $this->assertFileDoesNotExist($path);
+        $this->assertSame(0, Member::count());
+    }
+
+    public function test_corrupted_previews_are_rejected_by_append_and_replacement_actions(): void
+    {
+        foreach ([
+            ['append', 'imports.append', 'CORRUPT-APPEND', []],
+            ['append', 'imports.append_all', 'CORRUPT-APPEND-ALL', ['confirmed' => '1']],
+        ] as [$mode, $route, $memberId, $extra]) {
+            $this->inspectWorkbook($this->makeWorkbook([
+                ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+                [1, $memberId, 'Preview Member', 'MIGS', null, null],
+            ]), $mode)->assertRedirect(route('dashboard'));
+            $preview = session('member_import_preview');
+            $this->previewTokensToClean[] = $preview['token'];
+            $path = storage_path('app/private/member-imports/'.$preview['token'].'.jsonl');
+            $this->assertNotFalse(file_put_contents($path, '{invalid-json'.PHP_EOL));
+            $preview['hash'] = hash_file('sha256', $path);
+            session()->put('member_import_preview', $preview);
+
+            $this->post(route($route), array_merge(['token' => $preview['token']], $extra))
+                ->assertRedirect(route('dashboard'))
+                ->assertSessionHas('import_preview_expired', true);
+            $this->assertSame(0, Member::where('member_id', $memberId)->count());
+            $this->assertNull(session('member_import_preview'));
+            $this->assertFileDoesNotExist($path);
+        }
+    }
+
+    public function test_tampered_classification_counters_are_rejected_by_append_and_replace(): void
+    {
+        $this->inspectWorkbook($this->makeWorkbook([
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [1, 'TAMPERED-APPEND-COUNTERS', 'Preview Member', 'MIGS', null, null],
+        ]))->assertRedirect(route('dashboard'));
+        $appendPreview = session('member_import_preview');
+        $this->previewTokensToClean[] = $appendPreview['token'];
+        $appendPath = storage_path('app/private/member-imports/'.$appendPreview['token'].'.jsonl');
+        $appendContents = file_get_contents($appendPath);
+        $this->assertIsString($appendContents);
+        $this->assertNotFalse(file_put_contents(
+            $appendPath,
+            rtrim($appendContents, "\r\n").'  '.PHP_EOL,
+        ));
+        $appendPreview['new_member_count'] = 0;
+        $appendPreview['identical_existing_count'] = 1;
+        $appendPreview['existing_match_count'] = 1;
+        $appendPreview['hash'] = hash_file('sha256', $appendPath);
+        session()->put('member_import_preview', $appendPreview);
+
+        $this->post(route('imports.append'), ['token' => $appendPreview['token']])
+            ->assertRedirect(route('dashboard'))
+            ->assertSessionHas('import_preview_expired', true);
+        $this->assertSame(0, Member::count());
+        $this->assertSame(0, AttendanceRecord::count());
+        $this->assertFileDoesNotExist($appendPath);
+
+        $existing = Member::create([
+            'record_number' => 9,
+            'member_id' => 'PRESERVE-TAMPERED-REPLACE',
+            'name' => 'Existing Member',
+            'status' => 'MIGS',
+        ]);
+        $attendance = AttendanceRecord::create([
+            'attendance_session_id' => $this->activeSession->id,
+            'member_id' => $existing->id,
+            'attendance_status' => 'present',
+        ]);
+        $this->inspectWorkbook($this->makeWorkbook([
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [1, 'TAMPERED-REPLACE-COUNTERS', 'Replacement Member', 'MIGS', null, null],
+        ]), 'replace')->assertRedirect(route('dashboard'));
+        $replacePreview = session('member_import_preview');
+        $this->previewTokensToClean[] = $replacePreview['token'];
+        $replacePath = storage_path('app/private/member-imports/'.$replacePreview['token'].'.jsonl');
+        $replaceContents = file_get_contents($replacePath);
+        $this->assertIsString($replaceContents);
+        $this->assertNotFalse(file_put_contents(
+            $replacePath,
+            rtrim($replaceContents, "\r\n").'  '.PHP_EOL,
+        ));
+        $replacePreview['new_member_count'] = 0;
+        $replacePreview['hash'] = hash_file('sha256', $replacePath);
+        session()->put('member_import_preview', $replacePreview);
+
+        $this->post(route('imports.replacement.confirm'), ['token' => $replacePreview['token']])
+            ->assertRedirect(route('dashboard'))
+            ->assertSessionHas('import_preview_expired', true);
+        $this->assertSame(1, Member::count());
+        $this->assertSame('Existing Member', $existing->fresh()->name);
+        $this->assertSame(1, AttendanceRecord::count());
+        $this->assertSame('present', $attendance->fresh()->attendance_status);
+        $this->assertFileDoesNotExist($replacePath);
+    }
+
+    public function test_corrupted_replacement_preview_is_rejected_without_clearing_existing_data(): void
+    {
+        $existing = Member::create([
+            'record_number' => 999,
+            'member_id' => 'KEEP-CORRUPTED-REPLACE',
+            'name' => 'Existing Member',
+            'status' => 'MIGS',
+        ]);
+        $attendance = AttendanceRecord::create([
+            'attendance_session_id' => $this->activeSession->id,
+            'member_id' => $existing->id,
+            'attendance_status' => 'present',
+        ]);
+        $this->inspectWorkbook($this->makeWorkbook([
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [1, 'CORRUPT-REPLACE', 'Replacement Member', 'MIGS', null, null],
+        ]), 'replace')->assertRedirect(route('dashboard'));
+        $preview = session('member_import_preview');
+        $this->previewTokensToClean[] = $preview['token'];
+        $path = storage_path('app/private/member-imports/'.$preview['token'].'.jsonl');
+        $row = json_decode(file_get_contents($path), true, 512, JSON_THROW_ON_ERROR);
+        unset($row['record']);
+        $this->assertNotFalse(file_put_contents($path, json_encode($row, JSON_THROW_ON_ERROR).PHP_EOL));
+        $preview['hash'] = hash_file('sha256', $path);
+        session()->put('member_import_preview', $preview);
+
+        $this->post(route('imports.replacement.confirm'), ['token' => $preview['token']])
+            ->assertRedirect(route('dashboard'))
+            ->assertSessionHas('import_preview_expired', true);
+        $this->assertSame('Existing Member', $existing->fresh()->name);
+        $this->assertSame('present', $attendance->fresh()->attendance_status);
+        $this->assertFileDoesNotExist($path);
+    }
+
+    public function test_duplicate_review_recovers_from_a_corrupted_preview(): void
+    {
+        $existing = Member::create([
+            'record_number' => 1,
+            'member_id' => 'CORRUPT-DUPLICATE-REVIEW',
+            'name' => 'Existing Member',
+            'status' => 'MIGS',
+        ]);
+        $this->inspectWorkbook($this->makeWorkbook([
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [2, 'CORRUPT-DUPLICATE-REVIEW', 'Incoming Member', 'Non-MIGS', null, null],
+        ]))->assertRedirect(route('dashboard'));
+        $preview = session('member_import_preview');
+        $this->previewTokensToClean[] = $preview['token'];
+        $path = storage_path('app/private/member-imports/'.$preview['token'].'.jsonl');
+        $this->assertNotFalse(file_put_contents($path, '{invalid-json'.PHP_EOL));
+        $preview['hash'] = hash_file('sha256', $path);
+        session()->put('member_import_preview', $preview);
+
+        $this->get(route('imports.duplicates'))
+            ->assertRedirect(route('dashboard'))
+            ->assertSessionHas('import_preview_expired', true);
+        $this->assertNull(session('member_import_preview'));
+        $this->assertSame('Existing Member', $existing->fresh()->name);
+        $this->assertFileDoesNotExist($path);
+    }
+
+    public function test_expired_previews_cannot_be_appended_reviewed_or_replaced(): void
+    {
+        foreach ([
+            ['imports.append', []],
+            ['imports.append_all', ['confirmed' => '1']],
+        ] as $index => [$route, $extra]) {
+            $memberId = 'EXPIRED-APPEND-'.$index;
+            $this->inspectWorkbook($this->makeWorkbook([
+                ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+                [1, $memberId, 'Preview Member', 'MIGS', null, null],
+            ]))->assertRedirect(route('dashboard'));
+            $preview = session('member_import_preview');
+            $this->previewTokensToClean[] = $preview['token'];
+            $appendPath = storage_path('app/private/member-imports/'.$preview['token'].'.jsonl');
+            $this->assertTrue(touch($appendPath, time() - 7201));
+            $this->post(route($route), array_merge(['token' => $preview['token']], $extra))
+                ->assertRedirect(route('dashboard'))
+                ->assertSessionHas('import_preview_expired', true);
+            $this->assertSame(0, Member::where('member_id', $memberId)->count());
+        }
+        $this->assertSame(0, Member::count());
+
+        $existing = Member::create([
+            'record_number' => 1,
+            'member_id' => 'EXPIRED-DUPLICATE',
+            'name' => 'Existing Member',
+            'status' => 'MIGS',
+        ]);
+        $this->inspectWorkbook($this->makeWorkbook([
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [2, 'EXPIRED-DUPLICATE', 'Incoming Member', 'MIGS', null, null],
+        ]))->assertRedirect(route('dashboard'));
+        $preview = session('member_import_preview');
+        $this->previewTokensToClean[] = $preview['token'];
+        $duplicatePath = storage_path('app/private/member-imports/'.$preview['token'].'.jsonl');
+        $this->assertTrue(touch($duplicatePath, time() - 7201));
+        $this->get(route('imports.duplicates'))
+            ->assertRedirect(route('dashboard'))
+            ->assertSessionHas('import_preview_expired', true);
+        $this->assertSame('Existing Member', $existing->fresh()->name);
+
+        $this->inspectWorkbook($this->makeWorkbook([
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [2, 'EXPIRED-DUPLICATE', 'Incoming Member', 'MIGS', null, null],
+        ]))->assertRedirect(route('dashboard'));
+        $preview = session('member_import_preview');
+        $this->previewTokensToClean[] = $preview['token'];
+        $duplicatePostPath = storage_path('app/private/member-imports/'.$preview['token'].'.jsonl');
+        $this->assertTrue(touch($duplicatePostPath, time() - 7201));
+        $this->post(route('imports.duplicates.resolve'), [
+            'token' => $preview['token'],
+            'member_id' => 'EXPIRED-DUPLICATE',
+            'decision' => 'incoming',
+            'index' => 0,
+        ])->assertRedirect(route('dashboard'))
+            ->assertSessionHas('import_preview_expired', true);
+        $this->assertSame('Existing Member', $existing->fresh()->name);
+
+        $attendance = AttendanceRecord::create([
+            'attendance_session_id' => $this->activeSession->id,
+            'member_id' => $existing->id,
+            'attendance_status' => 'present',
+        ]);
+        $this->inspectWorkbook($this->makeWorkbook([
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [3, 'EXPIRED-REPLACE', 'Replacement Member', 'MIGS', null, null],
+        ]), 'replace')->assertRedirect(route('dashboard'));
+        $preview = session('member_import_preview');
+        $this->previewTokensToClean[] = $preview['token'];
+        $replacePath = storage_path('app/private/member-imports/'.$preview['token'].'.jsonl');
+        $this->assertTrue(touch($replacePath, time() - 7201));
+        $this->post(route('imports.replacement.confirm'), ['token' => $preview['token']])
+            ->assertRedirect(route('dashboard'))
+            ->assertSessionHas('import_preview_expired', true);
+        $this->assertSame(1, Member::count());
+        $this->assertSame('present', $attendance->fresh()->attendance_status);
+    }
+
+    public function test_expired_staged_workbook_is_rejected_but_recent_preview_remains_actionable(): void
+    {
+        $this->inspectWorkbook($this->makeWorkbookWithSheets([
+            'Roster A' => [
+                ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+                [1, 'STAGED-EXPIRED-A', 'First', 'MIGS', null, null],
+            ],
+            'Roster B' => [
+                ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+                [2, 'STAGED-EXPIRED-B', 'Second', 'MIGS', null, null],
+            ],
+        ]))->assertRedirect(route('dashboard'));
+        $discovery = session('member_import_discovery');
+        $this->stagedTokensToClean[] = $discovery['upload_token'];
+        $stagedPath = storage_path('app/private/member-imports/'.$discovery['upload_token'].'.xlsx');
+        $this->assertTrue(touch($stagedPath, time() - 7201));
+        $this->post(route('imports.worksheets.select'), ['candidate' => 0])
+            ->assertRedirect(route('dashboard'))
+            ->assertSessionHas('import_preview_expired', true);
+        $this->assertNull(session('member_import_discovery'));
+        $this->assertSame(0, Member::count());
+
+        $this->inspectWorkbook($this->makeWorkbook([
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [1, 'RECENT-PREVIEW', 'Recent Member', 'MIGS', null, null],
+        ]))->assertRedirect(route('dashboard'));
+        $preview = session('member_import_preview');
+        $path = storage_path('app/private/member-imports/'.$preview['token'].'.jsonl');
+        $this->assertTrue(touch($path, time() - 3600));
+        $this->post(route('imports.append'), ['token' => $preview['token']])
+            ->assertRedirect(route('dashboard'))
+            ->assertSessionHas('success', 'Append Validated Records completed.');
+        $this->assertSame(1, Member::where('member_id', 'RECENT-PREVIEW')->count());
     }
 
     public function test_strict_status_and_room_and_header_validation(): void
@@ -1315,6 +2102,15 @@ class VramsBasicFeatureTest extends TestCase
             'member_id' => $member->id,
             'attendance_status' => 'present',
         ]);
+        $historicalSession = AttendanceSession::create([
+            'name' => 'Historical Session',
+            'is_active' => false,
+        ]);
+        AttendanceRecord::create([
+            'attendance_session_id' => $historicalSession->id,
+            'member_id' => $member->id,
+            'attendance_status' => 'absent',
+        ]);
 
         $preview = $this->inspectWorkbook($this->makeWorkbookWithSheets([
             'Other Register' => [
@@ -1345,7 +2141,48 @@ class VramsBasicFeatureTest extends TestCase
         $this->assertSame(1, Member::count());
         $this->assertSame('007', Member::first()->member_id);
         $this->assertSame(1, Member::where('record_number', 7)->count());
+        $this->assertSame(1, AttendanceSession::count());
+        $this->assertSame('Default Attendance Session', AttendanceSession::first()->name);
         $this->assertNull(AttendanceRecord::first()->attendance_status);
+        $this->assertSame(AttendanceSession::first()->id, AttendanceRecord::first()->attendance_session_id);
+    }
+
+    public function test_successful_replacement_confirmation_cannot_be_replayed_after_session_cleanup_is_interrupted(): void
+    {
+        Member::create([
+            'record_number' => 999,
+            'member_id' => 'OLD-BEFORE-REPLAY',
+            'name' => 'Old Member',
+            'status' => 'MIGS',
+        ]);
+        $this->inspectWorkbook($this->makeWorkbook([
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [1, 'REPLAY-REPLACEMENT', 'Replacement Member', 'MIGS', null, null],
+        ]), 'replace')->assertRedirect(route('dashboard'));
+        $preview = session('member_import_preview');
+        $this->previewTokensToClean[] = $preview['token'];
+
+        app(MemberImportService::class)->replaceFromPreview(
+            $preview['token'],
+            $preview['hash'],
+            $preview['total_records'],
+        );
+        $replacement = Member::where('member_id', 'REPLAY-REPLACEMENT')->firstOrFail();
+        $attendance = AttendanceRecord::where('member_id', $replacement->id)->firstOrFail();
+        $attendance->update(['attendance_status' => 'present']);
+        $this->assertSame(1, DB::table('member_import_operations')
+            ->where('preview_token', $preview['token'])
+            ->where('operation', 'replacement')
+            ->count());
+
+        $this->post(route('imports.replacement.confirm'), ['token' => $preview['token']])
+            ->assertRedirect(route('dashboard'))
+            ->assertSessionHas('import_recovery_message', 'This replacement was already completed. The repeated confirmation was ignored.');
+
+        $this->assertSame(1, Member::count());
+        $this->assertSame('REPLAY-REPLACEMENT', Member::first()->member_id);
+        $this->assertSame('present', $attendance->fresh()->attendance_status);
+        $this->assertSame(1, AttendanceSession::count());
     }
 
     public function test_large_replace_streams_multiple_batches_and_preserves_leading_zero_member_ids(): void
@@ -1417,7 +2254,9 @@ class VramsBasicFeatureTest extends TestCase
         $this->assertSame(0, Member::where('member_id', 'OLD-REPLACE')->count());
         $this->assertSame('00001', Member::where('record_number', 1)->value('member_id'));
         $this->assertSame('00501', Member::where('record_number', 501)->value('member_id'));
-        $this->assertSame(501, AttendanceRecord::where('attendance_session_id', $this->activeSession->id)->count());
+        $replacementSession = AttendanceSession::where('is_active', true)->firstOrFail();
+        $this->assertSame(1, AttendanceSession::count());
+        $this->assertSame(501, AttendanceRecord::where('attendance_session_id', $replacementSession->id)->count());
         $this->assertSame(501, AttendanceRecord::whereNull('attendance_status')->count());
         $expectedMemberIds = array_map(
             static fn (int $number): string => sprintf('%05d', $number),
@@ -1425,7 +2264,7 @@ class VramsBasicFeatureTest extends TestCase
         );
         $attendanceMemberIds = AttendanceRecord::query()
             ->join('members', 'members.id', '=', 'attendance_records.member_id')
-            ->where('attendance_records.attendance_session_id', $this->activeSession->id)
+            ->where('attendance_records.attendance_session_id', $replacementSession->id)
             ->orderBy('members.record_number')
             ->pluck('members.member_id')
             ->all();
@@ -1460,12 +2299,12 @@ class VramsBasicFeatureTest extends TestCase
 
         $this->post(route('imports.replacement.confirm'), ['token' => $preview['token']])
             ->assertRedirect(route('dashboard'))
-            ->assertSessionHasErrors('token');
+            ->assertSessionHas('import_preview_expired', true);
 
         $this->assertSame(1, Member::count());
         $this->assertSame('EXISTING', Member::first()->member_id);
         $this->assertSame('present', AttendanceRecord::first()->attendance_status);
-        $this->assertFileExists($previewPath);
+        $this->assertFileDoesNotExist($previewPath);
     }
 
     public function test_replace_rejects_preview_record_count_mismatch_before_transaction(): void
@@ -1547,14 +2386,18 @@ class VramsBasicFeatureTest extends TestCase
 
         $this->post(route('imports.replacement.confirm'), ['token' => $preview['token']])
             ->assertRedirect(route('dashboard'))
-            ->assertSessionHasErrors('token');
+            ->assertSessionHas('import_preview_expired', true);
 
         $this->assertTrue($modified);
         $this->assertSame(1, Member::count());
         $this->assertSame('EXISTING', Member::first()->member_id);
+        $this->assertSame(1, AttendanceSession::count());
+        $this->assertSame($this->activeSession->id, AttendanceSession::first()->id);
+        $this->assertSame('Default Attendance Session', AttendanceSession::first()->name);
         $this->assertSame(1, AttendanceRecord::count());
+        $this->assertSame($this->activeSession->id, AttendanceRecord::first()->attendance_session_id);
         $this->assertSame('present', AttendanceRecord::first()->attendance_status);
-        $this->assertFileExists($previewPath);
+        $this->assertFileDoesNotExist($previewPath);
     }
 
     public function test_append_all_rolls_back_bulk_updates_when_a_later_batch_fails(): void
@@ -1670,11 +2513,17 @@ class VramsBasicFeatureTest extends TestCase
             'room_number' => null,
             'remarks' => null,
         ]);
-        AttendanceRecord::create([
+        $originalMemberAttributes = $existingMember->getAttributes();
+        ksort($originalMemberAttributes);
+        $originalSessionAttributes = $this->activeSession->fresh()->getAttributes();
+        ksort($originalSessionAttributes);
+        $originalAttendanceRecord = AttendanceRecord::create([
             'attendance_session_id' => $this->activeSession->id,
             'member_id' => $existingMember->id,
             'attendance_status' => 'present',
         ]);
+        $originalAttendanceAttributes = $originalAttendanceRecord->getAttributes();
+        ksort($originalAttendanceAttributes);
 
         $rows = [['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks']];
         for ($number = 1; $number <= 251; $number++) {
@@ -1704,9 +2553,35 @@ class VramsBasicFeatureTest extends TestCase
         $failed->assertRedirect(route('dashboard'))->assertSessionHasErrors('file');
         $this->assertSame(1, Member::count());
         $this->assertSame('EXISTING', Member::first()->member_id);
+        $restoredMemberAttributes = $existingMember->fresh()->getAttributes();
+        ksort($restoredMemberAttributes);
+        $this->assertSame($originalMemberAttributes, $restoredMemberAttributes);
         $this->assertSame(1, AttendanceRecord::count());
         $this->assertSame('present', AttendanceRecord::first()->attendance_status);
+        $restoredAttendanceAttributes = $originalAttendanceRecord->fresh()->getAttributes();
+        ksort($restoredAttendanceAttributes);
+        $this->assertSame($originalAttendanceAttributes, $restoredAttendanceAttributes);
+        $this->assertSame(1, AttendanceSession::count());
+        $restoredSessionAttributes = $this->activeSession->fresh()->getAttributes();
+        ksort($restoredSessionAttributes);
+        $this->assertSame($originalSessionAttributes, $restoredSessionAttributes);
+        $this->assertSame(0, Member::where('member_id', 'like', 'REPLACEMENT-%')->count());
         $this->assertFileExists(storage_path('app/private/member-imports/'.$preview['token'].'.jsonl'));
+        $this->assertSame(0, DB::table('member_import_operations')
+            ->where('preview_token', $preview['token'])
+            ->where('operation', 'replacement')
+            ->count());
+
+        DB::statement('DROP TRIGGER fail_replacement_attendance_insert');
+        $this->post(route('imports.replacement.confirm'), ['token' => $preview['token']])
+            ->assertRedirect(route('dashboard'));
+        $this->assertSame(251, Member::count());
+        $this->assertSame(251, AttendanceRecord::count());
+        $this->assertSame(1, AttendanceSession::count());
+        $this->assertSame(1, DB::table('member_import_operations')
+            ->where('preview_token', $preview['token'])
+            ->where('operation', 'replacement')
+            ->count());
     }
 
     public function test_attendance_update_persists_without_affecting_other_members(): void
@@ -1907,27 +2782,44 @@ class VramsBasicFeatureTest extends TestCase
             ]);
         }
 
-        $this->get(route('dashboard'))
+        $dashboard = $this->get(route('dashboard'))
             ->assertOk()
             ->assertSee('The current attendance session.')
             ->assertSee('All attendance records, including historical records from other sessions.')
             ->assertSee('All existing member records.')
             ->assertSee('Download and retain the exported Excel report before proceeding.')
             ->assertSee('name="confirm_clear" value="0"', false)
+            ->assertSee('name="clear_token"', false)
             ->assertSee('Cancel');
+        $clearToken = $this->extractClearConfirmationToken($dashboard);
 
         $this->from(route('dashboard'))
-            ->post(route('attendance.clear'), ['confirm_clear' => '0'])
+            ->post(route('attendance.clear'), [
+                'confirm_clear' => '0',
+                'clear_token' => $clearToken,
+            ])
             ->assertRedirect(route('dashboard'))
             ->assertSessionHasErrors('confirm_clear');
         $this->assertSame(2, AttendanceSession::count());
         $this->assertSame(1, Member::count());
         $this->assertSame(2, AttendanceRecord::count());
 
-        $this->post(route('attendance.clear'), ['confirm_clear' => '1'])
+        $this->post(route('attendance.clear'), [
+            'confirm_clear' => '1',
+            'clear_token' => $clearToken,
+        ])
             ->assertRedirect(route('dashboard'))
             ->assertSessionHas('success');
 
+        $this->assertSame(0, AttendanceSession::count());
+        $this->assertSame(0, Member::count());
+        $this->assertSame(0, AttendanceRecord::count());
+
+        $this->post(route('attendance.clear'), [
+            'confirm_clear' => '1',
+            'clear_token' => $clearToken,
+        ])->assertRedirect(route('dashboard'))
+            ->assertSessionHasErrors('clear_token');
         $this->assertSame(0, AttendanceSession::count());
         $this->assertSame(0, Member::count());
         $this->assertSame(0, AttendanceRecord::count());
@@ -1941,6 +2833,7 @@ class VramsBasicFeatureTest extends TestCase
             'member_id' => $member->id,
             'attendance_status' => 'present',
         ]);
+        $clearToken = $this->clearConfirmationToken();
 
         DB::statement(<<<'SQL'
             CREATE TRIGGER fail_attendance_session_clear
@@ -1951,7 +2844,10 @@ class VramsBasicFeatureTest extends TestCase
             SQL);
 
         $this->from(route('dashboard'))
-            ->post(route('attendance.clear'), ['confirm_clear' => '1'])
+            ->post(route('attendance.clear'), [
+                'confirm_clear' => '1',
+                'clear_token' => $clearToken,
+            ])
             ->assertRedirect(route('dashboard'))
             ->assertSessionHasErrors('confirm_clear');
 
@@ -1961,11 +2857,23 @@ class VramsBasicFeatureTest extends TestCase
         $this->assertSame('present', AttendanceRecord::first()->attendance_status);
 
         DB::statement('DROP TRIGGER fail_attendance_session_clear');
+
+        $this->post(route('attendance.clear'), [
+            'confirm_clear' => '1',
+            'clear_token' => $clearToken,
+        ])->assertRedirect(route('dashboard'))
+            ->assertSessionHas('success');
+        $this->assertSame(0, AttendanceSession::count());
+        $this->assertSame(0, Member::count());
+        $this->assertSame(0, AttendanceRecord::count());
     }
 
     public function test_cleared_dashboard_stays_empty_until_valid_worksheet_import_creates_a_fresh_session(): void
     {
-        $this->post(route('attendance.clear'), ['confirm_clear' => '1'])
+        $this->post(route('attendance.clear'), [
+            'confirm_clear' => '1',
+            'clear_token' => $this->clearConfirmationToken(),
+        ])
             ->assertRedirect(route('dashboard'));
 
         $this->assertSame(0, AttendanceSession::count());
@@ -1994,6 +2902,207 @@ class VramsBasicFeatureTest extends TestCase
         $this->assertSame(1, Member::count());
         $this->assertSame(1, AttendanceRecord::count());
         $this->assertNull(AttendanceRecord::first()->attendance_status);
+    }
+
+    public function test_old_clear_confirmation_is_rejected_after_an_import(): void
+    {
+        $existing = $this->createMember('EXISTING', 'MIGS');
+        AttendanceRecord::create([
+            'attendance_session_id' => $this->activeSession->id,
+            'member_id' => $existing->id,
+            'attendance_status' => 'present',
+        ]);
+        $clearToken = $this->clearConfirmationToken();
+
+        $this->importWorkbook($this->makeWorkbook([
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [2, 'IMPORTED', 'Imported Member', 'Non-MIGS', 'R2', ''],
+        ]))->assertRedirect(route('dashboard'));
+
+        $this->post(route('attendance.clear'), [
+            'confirm_clear' => '1',
+            'clear_token' => $clearToken,
+        ])->assertRedirect(route('dashboard'))
+            ->assertSessionHasErrors('clear_token');
+
+        $this->assertSame(2, Member::count());
+        $this->assertSame(2, AttendanceRecord::count());
+        $this->assertSame(1, AttendanceSession::count());
+    }
+
+    public function test_old_clear_confirmation_is_rejected_after_attendance_changes(): void
+    {
+        $member = $this->createMember('00001', 'MIGS');
+        $record = AttendanceRecord::create([
+            'attendance_session_id' => $this->activeSession->id,
+            'member_id' => $member->id,
+            'attendance_status' => null,
+        ]);
+        $clearToken = $this->clearConfirmationToken();
+
+        $this->patch(route('attendance.update', $member), [
+            'attendance_status' => 'absent',
+        ])->assertOk();
+
+        $this->post(route('attendance.clear'), [
+            'confirm_clear' => '1',
+            'clear_token' => $clearToken,
+        ])->assertRedirect(route('dashboard'))
+            ->assertSessionHasErrors('clear_token');
+
+        $this->assertSame(1, Member::count());
+        $this->assertSame(1, AttendanceRecord::count());
+        $this->assertSame('absent', $record->fresh()->attendance_status);
+        $this->assertSame(1, AttendanceSession::count());
+    }
+
+    public function test_new_clear_confirmation_works_after_a_successful_clear(): void
+    {
+        $member = $this->createMember('FIRST', 'MIGS');
+        AttendanceRecord::create([
+            'attendance_session_id' => $this->activeSession->id,
+            'member_id' => $member->id,
+            'attendance_status' => 'present',
+        ]);
+
+        $this->post(route('attendance.clear'), [
+            'confirm_clear' => '1',
+            'clear_token' => $this->clearConfirmationToken(),
+        ])->assertRedirect(route('dashboard'))
+            ->assertSessionHas('success');
+
+        $this->importWorkbook($this->makeWorkbook([
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [1, 'SECOND', 'Second Member', 'MIGS', 'R1', ''],
+        ]))->assertRedirect(route('dashboard'));
+
+        $this->post(route('attendance.clear'), [
+            'confirm_clear' => '1',
+            'clear_token' => $this->clearConfirmationToken(),
+        ])->assertRedirect(route('dashboard'))
+            ->assertSessionHas('success');
+
+        $this->assertSame(0, AttendanceSession::count());
+        $this->assertSame(0, Member::count());
+        $this->assertSame(0, AttendanceRecord::count());
+    }
+
+    public function test_clearing_an_empty_register_is_safe(): void
+    {
+        $this->post(route('attendance.clear'), [
+            'confirm_clear' => '1',
+            'clear_token' => $this->clearConfirmationToken(),
+        ])->assertRedirect(route('dashboard'))
+            ->assertSessionHas('success');
+
+        $this->assertSame(0, AttendanceSession::count());
+        $this->assertSame(0, Member::count());
+        $this->assertSame(0, AttendanceRecord::count());
+    }
+
+    public function test_attendance_session_seeder_invalidates_clear_confirmation_when_sessions_change(): void
+    {
+        $historicalSession = AttendanceSession::create([
+            'name' => 'Historical Session',
+            'is_active' => true,
+        ]);
+        $clearToken = $this->clearConfirmationToken();
+
+        $this->seed(AttendanceSessionSeeder::class);
+
+        $this->assertFalse($historicalSession->fresh()->is_active);
+        $this->assertTrue($this->activeSession->fresh()->is_active);
+        $this->assertSame(1, AttendanceSession::where('is_active', true)->count());
+
+        $this->post(route('attendance.clear'), [
+            'confirm_clear' => '1',
+            'clear_token' => $clearToken,
+        ])->assertRedirect(route('dashboard'))
+            ->assertSessionHasErrors('clear_token');
+
+        $this->assertSame(2, AttendanceSession::count());
+    }
+
+    public function test_attendance_session_seeder_does_not_invalidate_confirmation_when_nothing_changes(): void
+    {
+        $clearToken = $this->clearConfirmationToken();
+
+        $this->seed(AttendanceSessionSeeder::class);
+
+        $this->post(route('attendance.clear'), [
+            'confirm_clear' => '1',
+            'clear_token' => $clearToken,
+        ])->assertRedirect(route('dashboard'))
+            ->assertSessionHas('success');
+
+        $this->assertSame(0, AttendanceSession::count());
+        $this->assertSame(0, Member::count());
+        $this->assertSame(0, AttendanceRecord::count());
+    }
+
+    public function test_overlapping_clear_submission_cannot_reuse_confirmation(): void
+    {
+        $member = $this->createMember('00001', 'MIGS');
+        AttendanceRecord::create([
+            'attendance_session_id' => $this->activeSession->id,
+            'member_id' => $member->id,
+            'attendance_status' => 'present',
+        ]);
+        $clearToken = $this->clearConfirmationToken();
+        $overlappingResponse = null;
+        $overlappingRejected = false;
+        $submittedOverlappingRequest = false;
+
+        DB::listen(function ($query) use (
+            &$overlappingResponse,
+            &$overlappingRejected,
+            &$submittedOverlappingRequest,
+            $clearToken,
+        ): void {
+            if ($submittedOverlappingRequest
+                || ! preg_match('/^\s*delete\b/i', $query->sql)
+                || ! str_contains($query->sql, 'attendance_records')) {
+                return;
+            }
+
+            $submittedOverlappingRequest = true;
+            $overlappingResponse = $this->post(route('attendance.clear'), [
+                'confirm_clear' => '1',
+                'clear_token' => $clearToken,
+            ]);
+            $overlappingResponse->assertRedirect(route('dashboard'))
+                ->assertSessionHasErrors('clear_token');
+            $overlappingRejected = true;
+        });
+
+        $this->post(route('attendance.clear'), [
+            'confirm_clear' => '1',
+            'clear_token' => $clearToken,
+        ])->assertRedirect(route('dashboard'))
+            ->assertSessionHas('success');
+
+        $this->assertTrue($submittedOverlappingRequest);
+        $this->assertTrue($overlappingRejected);
+        $this->assertNotNull($overlappingResponse);
+        $this->assertSame(0, AttendanceSession::count());
+        $this->assertSame(0, Member::count());
+        $this->assertSame(0, AttendanceRecord::count());
+    }
+
+    private function clearConfirmationToken(): string
+    {
+        return $this->extractClearConfirmationToken($this->get(route('dashboard'))->assertOk());
+    }
+
+    private function extractClearConfirmationToken($response): string
+    {
+        $matches = [];
+        $this->assertSame(
+            1,
+            preg_match('/name="clear_token" value="([a-f0-9-]{36})"/i', $response->getContent(), $matches),
+        );
+
+        return $matches[1];
     }
 
     private function createMember(string $memberId, string $status): Member

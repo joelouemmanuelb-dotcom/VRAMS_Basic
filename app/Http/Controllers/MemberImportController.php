@@ -2,14 +2,17 @@
 
 namespace App\Http\Controllers;
 
+use App\Exceptions\DuplicateReviewConflict;
+use App\Exceptions\ImportOperationAlreadyCompleted;
+use App\Exceptions\InvalidMemberImportPreview;
 use App\Models\Member;
+use App\Services\MemberImportOperationStore;
 use App\Services\MemberImportPreviewStore;
 use App\Services\MemberImportService;
 use Illuminate\Database\QueryException;
+use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
-use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use RuntimeException;
@@ -31,6 +34,7 @@ class MemberImportController extends Controller
     public function __construct(
         private MemberImportService $imports,
         private MemberImportPreviewStore $previewStore,
+        private MemberImportOperationStore $operationStore,
     ) {}
 
     public function inspect(Request $request)
@@ -76,7 +80,13 @@ class MemberImportController extends Controller
             $directory = storage_path(self::STAGING_DIRECTORY);
             File::ensureDirectoryExists($directory);
             $request->file('file')->move($directory, $token.'.xlsx');
+            $uploadHash = hash_file('sha256', $this->stagedPath($token));
+            if (! is_string($uploadHash)) {
+                $this->removeStagedUpload($token);
+                throw new RuntimeException('Unable to verify the staged member-import workbook.');
+            }
             $state['upload_token'] = $token;
+            $state['upload_hash'] = $uploadHash;
         }
 
         $request->session()->put(self::DISCOVERY_SESSION_KEY, $state);
@@ -86,75 +96,52 @@ class MemberImportController extends Controller
 
     public function selectWorksheet(Request $request)
     {
-        $correlationId = (string) Str::uuid();
-        $timingContext = ['correlation_id' => $correlationId];
-        $controllerStartedAt = hrtime(true);
-        $requestStartedAt = $request->server('REQUEST_TIME_FLOAT');
-        try {
-            $selectionStartedAt = hrtime(true);
-            $state = $request->session()->get(self::DISCOVERY_SESSION_KEY);
-            if (! is_array($state) || ! isset($state['upload_token'], $state['candidates'])) {
-                throw ValidationException::withMessages([
-                    'file' => 'The worksheet selection expired. Please upload the workbook again.',
-                ]);
-            }
+        $state = $request->session()->get(self::DISCOVERY_SESSION_KEY);
+        if (! is_array($state)
+            || ! is_string($state['upload_token'] ?? null)
+            || ! is_string($state['upload_hash'] ?? null)
+            || ! is_array($state['candidates'] ?? null)
+            || ! array_is_list($state['candidates'])
+            || ! in_array($state['mode'] ?? null, ['append', 'replace'], true)) {
+            $this->clearDiscovery($request);
 
-            $validated = $request->validate([
-                'candidate' => ['required', 'integer', 'min:0'],
-            ]);
-            $candidate = $state['candidates'][$validated['candidate']] ?? null;
-            if (! is_array($candidate)) {
-                throw ValidationException::withMessages([
-                    'file' => 'The selected worksheet is not one of the detected candidates.',
-                ]);
-            }
-
-            $token = $state['upload_token'];
-            $path = $this->stagedPath($token);
-            if (! is_file($path)) {
-                $request->session()->forget(self::DISCOVERY_SESSION_KEY);
-                throw ValidationException::withMessages([
-                    'file' => 'The staged workbook expired. Please upload it again.',
-                ]);
-            }
-
-            if (is_string($state['mode'] ?? null) && in_array($state['mode'], ['append', 'replace'], true)) {
-                $timingContext['mode'] = $state['mode'];
-            }
-
-            Log::info('member_import.worksheet_select_timing', array_merge($timingContext, [
-                'stage' => 'staged_workbook_and_selection_retrieval',
-                'event' => 'complete',
-                'elapsed_ms' => round((hrtime(true) - $selectionStartedAt) / 1_000_000, 3),
-            ]));
-
-            try {
-                $preview = $this->imports->previewWorksheet(
-                    $path,
-                    $candidate,
-                    $state['mode'],
-                    measurePerformance: true,
-                    timingCorrelationId: $correlationId,
-                );
-            } finally {
-                $this->removeStagedUpload($token);
-                $request->session()->forget(self::DISCOVERY_SESSION_KEY);
-            }
-
-            $this->storePreview($request, $preview);
-
-            return redirect()->route('dashboard');
-        } finally {
-            $requestElapsedMs = is_numeric($requestStartedAt)
-                ? (microtime(true) - (float) $requestStartedAt) * 1000
-                : (hrtime(true) - $controllerStartedAt) / 1_000_000;
-
-            Log::info('member_import.worksheet_select_timing', array_merge($timingContext, [
-                'stage' => 'total_request_processing',
-                'elapsed_ms' => round($requestElapsedMs, 3),
-                'timing_scope' => is_numeric($requestStartedAt) ? 'php_request' : 'controller_action',
-            ]));
+            return redirect()->route('dashboard')->with('import_preview_expired', true);
         }
+
+        $validated = $request->validate([
+            'candidate' => ['required', 'integer', 'min:0'],
+        ]);
+        $candidate = $state['candidates'][$validated['candidate']] ?? null;
+        if (! is_array($candidate)) {
+            throw ValidationException::withMessages([
+                'file' => 'The selected worksheet is not one of the detected candidates.',
+            ]);
+        }
+
+        $token = $state['upload_token'];
+        try {
+            $this->previewStore->validateStagedWorkbook($token, $state['upload_hash']);
+        } catch (InvalidMemberImportPreview) {
+            $this->clearDiscovery($request);
+
+            return redirect()->route('dashboard')->with('import_preview_expired', true);
+        }
+        $path = $this->stagedPath($token);
+
+        try {
+            $preview = $this->imports->previewWorksheet(
+                $path,
+                $candidate,
+                $state['mode'],
+            );
+        } finally {
+            $this->removeStagedUpload($token);
+            $request->session()->forget(self::DISCOVERY_SESSION_KEY);
+        }
+
+        $this->storePreview($request, $preview);
+
+        return redirect()->route('dashboard');
     }
 
     public function confirmAppend(Request $request)
@@ -165,13 +152,15 @@ class MemberImportController extends Controller
                 'token' => 'Validated records from this preview have already been appended.',
             ]);
         }
-        $hasReviewDuplicates = $this->previewStore->duplicateCount($preview['token']) > 0;
         try {
+            $hasReviewDuplicates = $this->previewStore->duplicateCount($preview['token']) > 0;
             $summary = $this->imports->appendValidatedFromPreview(
                 $preview['token'],
                 $preview['hash'],
                 $preview['total_records'],
             );
+        } catch (InvalidMemberImportPreview) {
+            $this->redirectForUnavailablePreview($request);
         } catch (QueryException $exception) {
             report($exception);
             throw ValidationException::withMessages([
@@ -212,6 +201,8 @@ class MemberImportController extends Controller
                 [],
                 true,
             );
+        } catch (InvalidMemberImportPreview) {
+            $this->redirectForUnavailablePreview($request);
         } catch (QueryException $exception) {
             report($exception);
             throw ValidationException::withMessages([
@@ -226,27 +217,30 @@ class MemberImportController extends Controller
     public function duplicateReview(Request $request)
     {
         $preview = $request->session()->get(self::PREVIEW_SESSION_KEY);
-        if (! is_array($preview)
-            || ($preview['mode'] ?? null) !== 'append'
-            || ($preview['complete'] ?? false) !== true) {
-            throw ValidationException::withMessages([
-                'token' => 'The duplicate review preview is invalid or expired.',
-            ]);
+        if (! is_array($preview)) {
+            return redirect()->route('dashboard');
         }
 
-        $count = $this->previewStore->duplicateCount($preview['token']);
-        $decisions = $request->session()->get(self::DUPLICATE_DECISIONS_SESSION_KEY, []);
-        $resolvedCount = is_array($decisions)
-            ? count(array_filter($decisions, static fn ($decision): bool => in_array($decision, ['incoming', 'existing'], true)))
-            : 0;
+        try {
+            $this->previewStore->validatePreview($preview, 'append');
+            $previewToken = $preview['token'];
+            $count = $this->previewStore->duplicateCount($previewToken);
+            $decisions = $this->duplicateDecisions($request, $previewToken);
+        } catch (InvalidMemberImportPreview) {
+            $this->redirectForUnavailablePreview($request);
+        }
+        $resolvedCount = count($decisions);
 
         if ($count === 0 || $resolvedCount >= $count) {
             return redirect()->route('dashboard');
         }
-
         $index = max(0, min($count - 1, (int) $request->query('index', $request->session()->get(self::DUPLICATE_INDEX_SESSION_KEY, 0))));
         $request->session()->put(self::DUPLICATE_INDEX_SESSION_KEY, $index);
-        $duplicate = $this->previewStore->duplicateAt($preview['token'], $index);
+        try {
+            $duplicate = $this->previewStore->duplicateAt($preview['token'], $index);
+        } catch (InvalidMemberImportPreview) {
+            $this->redirectForUnavailablePreview($request);
+        }
         if (! is_array($duplicate)) {
             throw ValidationException::withMessages([
                 'token' => 'The duplicate review record could not be loaded.',
@@ -279,7 +273,11 @@ class MemberImportController extends Controller
             ]);
         }
 
-        $duplicate = $this->previewStore->duplicateAt($preview['token'], $validated['index']);
+        try {
+            $duplicate = $this->previewStore->duplicateAt($preview['token'], $validated['index']);
+        } catch (InvalidMemberImportPreview) {
+            $this->redirectForUnavailablePreview($request);
+        }
         if (! is_array($duplicate)
             || ($duplicate['record']['member_id'] ?? null) !== $validated['member_id']) {
             throw ValidationException::withMessages([
@@ -287,44 +285,60 @@ class MemberImportController extends Controller
             ]);
         }
 
-        if ($validated['decision'] === 'incoming') {
-            $record = $duplicate['record'];
-            try {
-                DB::transaction(function () use ($record): void {
-                    $member = Member::query()
-                        ->where('member_id', $record['member_id'])
-                        ->lockForUpdate()
-                        ->first();
-                    if ($member === null) {
-                        throw ValidationException::withMessages([
-                            'file' => "MemberID '{$record['member_id']}' no longer exists. Refresh the preview before resolving this duplicate.",
-                        ]);
-                    }
-
-                    $member->fill([
-                        'record_number' => $record['record_number'],
-                        'member_id' => $record['member_id'],
-                        'name' => $record['name'],
-                        'status' => $record['status'],
-                        'room_number' => $record['room_number'],
-                        'remarks' => $record['remarks'],
-                    ])->save();
-                });
-            } catch (QueryException $exception) {
-                report($exception);
-                throw ValidationException::withMessages([
-                    'file' => 'The database could not update this reviewed member. No changes were saved.',
-                ]);
-            }
+        $decisions = $this->duplicateDecisions($request, $preview['token']);
+        if (array_key_exists($validated['member_id'], $decisions)) {
+            return redirect()->route('dashboard')->with(
+                'import_recovery_message',
+                'This duplicate decision was already recorded. No change was applied from this submission.',
+            );
         }
 
-        $decisions = $request->session()->get(self::DUPLICATE_DECISIONS_SESSION_KEY, []);
-        $decisions = is_array($decisions) ? $decisions : [];
+        try {
+            $resolution = $this->imports->resolveDuplicateFromPreview(
+                $preview['token'],
+                $preview['hash'],
+                $duplicate,
+                $validated['decision'],
+            );
+        } catch (InvalidMemberImportPreview) {
+            $this->redirectForUnavailablePreview($request);
+        } catch (DuplicateReviewConflict) {
+            $this->redirectForUnavailablePreview(
+                $request,
+                'The member changed after this preview was generated. Upload the workbook again to review the latest record.',
+            );
+        } catch (QueryException $exception) {
+            report($exception);
+            throw ValidationException::withMessages([
+                'file' => 'The database could not save this duplicate decision. No changes were saved.',
+            ]);
+        }
+
+        if ($resolution === 'member_missing') {
+            $this->redirectForUnavailablePreview(
+                $request,
+                'The member changed after this preview was generated. Upload the workbook again to review the latest record.',
+            );
+        }
+
+        if ($resolution === 'already_resolved') {
+            $this->duplicateDecisions($request, $preview['token']);
+
+            return redirect()->route('dashboard')->with(
+                'import_recovery_message',
+                'This duplicate decision was already recorded. No change was applied from this submission.',
+            );
+        }
+
         $decisions[$validated['member_id']] = $validated['decision'];
         $request->session()->put(self::DUPLICATE_DECISIONS_SESSION_KEY, $decisions);
         $request->session()->put(self::DUPLICATE_INDEX_SESSION_KEY, $validated['index']);
 
-        $count = $this->previewStore->duplicateCount($preview['token']);
+        try {
+            $count = $this->previewStore->duplicateCount($preview['token']);
+        } catch (InvalidMemberImportPreview) {
+            $this->redirectForUnavailablePreview($request);
+        }
         $resolvedCount = count(array_filter(
             $decisions,
             static fn ($decision): bool => in_array($decision, ['incoming', 'existing'], true),
@@ -340,12 +354,23 @@ class MemberImportController extends Controller
 
     public function confirmReplacement(Request $request)
     {
-        $preview = $this->previewForCommit($request, 'replace', verifyFileHash: false);
+        $preview = $this->previewForCommit($request, 'replace');
         try {
             $recordCount = $this->imports->replaceFromPreview(
                 $preview['token'],
                 $preview['hash'],
                 $preview['total_records'],
+            );
+        } catch (InvalidMemberImportPreview) {
+            $this->redirectForUnavailablePreview($request);
+        } catch (ValidationException) {
+            $this->redirectForUnavailablePreview($request);
+        } catch (ImportOperationAlreadyCompleted) {
+            $this->clearPreview($request);
+
+            return redirect()->route('dashboard')->with(
+                'import_recovery_message',
+                'This replacement was already completed. The repeated confirmation was ignored.',
             );
         } catch (QueryException $exception) {
             report($exception);
@@ -377,6 +402,15 @@ class MemberImportController extends Controller
             'clear_search' => ['sometimes', 'in:1'],
         ]);
 
+        $preview = $request->session()->get(self::PREVIEW_SESSION_KEY);
+        if (is_array($preview)) {
+            try {
+                $this->previewStore->validatePreview($preview);
+            } catch (InvalidMemberImportPreview) {
+                $this->redirectForUnavailablePreview($request);
+            }
+        }
+
         if (isset($validated['clear_search'])) {
             $request->session()->forget(self::PREVIEW_SEARCH_SESSION_KEY);
         } else {
@@ -396,7 +430,8 @@ class MemberImportController extends Controller
     {
         if (($preview['complete'] ?? false) !== true
             || ! is_string($preview['token'] ?? null)
-            || ! is_string($preview['hash'] ?? null)) {
+            || ! is_string($preview['hash'] ?? null)
+            || ! in_array($preview['mode'] ?? null, ['append', 'replace'], true)) {
             throw ValidationException::withMessages([
                 'file' => 'The workbook preview did not complete. Please inspect the workbook again.',
             ]);
@@ -404,7 +439,13 @@ class MemberImportController extends Controller
 
         try {
             $preview['existing_count'] = $preview['mode'] === 'replace' ? Member::count() : null;
+            $this->previewStore->validatePreview($preview);
             $request->session()->put(self::PREVIEW_SESSION_KEY, $preview);
+        } catch (InvalidMemberImportPreview) {
+            $this->previewStore->delete($preview['token']);
+            throw ValidationException::withMessages([
+                'file' => 'The generated preview is incomplete. Please upload the workbook again.',
+            ]);
         } catch (\Throwable $exception) {
             $this->previewStore->delete($preview['token']);
             throw $exception;
@@ -418,36 +459,27 @@ class MemberImportController extends Controller
         Request $request,
         string $mode,
         bool $allowInvalidAppend = false,
-        bool $verifyFileHash = true,
     ): array {
         $request->validate([
             'token' => ['required', 'string'],
         ]);
 
         $preview = $request->session()->get(self::PREVIEW_SESSION_KEY);
-        if (! is_array($preview)
-            || ! hash_equals((string) ($preview['token'] ?? ''), (string) $request->input('token'))
-            || ($preview['mode'] ?? null) !== $mode
-            || ($preview['complete'] ?? false) !== true
-            || ! is_int($preview['total_records'] ?? null)) {
+        if (! is_array($preview)) {
+            $this->redirectForUnavailablePreview($request);
+        }
+
+        try {
+            $this->previewStore->validatePreview($preview);
+        } catch (InvalidMemberImportPreview) {
+            $this->redirectForUnavailablePreview($request);
+        }
+
+        if (! hash_equals($preview['token'], (string) $request->input('token'))
+            || $preview['mode'] !== $mode) {
             throw ValidationException::withMessages([
                 'token' => 'The import preview is invalid or expired. Please inspect the workbook again.',
             ]);
-        }
-
-        if (! is_string($preview['hash'] ?? null)) {
-            throw ValidationException::withMessages([
-                'token' => 'The import preview changed. Please inspect the workbook again.',
-            ]);
-        }
-
-        if ($verifyFileHash) {
-            $hash = $this->previewStore->hash($preview['token']);
-            if (! is_string($hash) || ! hash_equals($preview['hash'], $hash)) {
-                throw ValidationException::withMessages([
-                    'token' => 'The import preview changed. Please inspect the workbook again.',
-                ]);
-            }
         }
 
         $canSkipInvalidAppendRows = $allowInvalidAppend
@@ -466,7 +498,7 @@ class MemberImportController extends Controller
     private function clearDiscovery(Request $request): void
     {
         $state = $request->session()->get(self::DISCOVERY_SESSION_KEY);
-        if (is_array($state) && isset($state['upload_token'])) {
+        if (is_array($state) && is_string($state['upload_token'] ?? null)) {
             $this->removeStagedUpload($state['upload_token']);
         }
 
@@ -476,14 +508,38 @@ class MemberImportController extends Controller
     private function clearPreview(Request $request): void
     {
         $preview = $request->session()->get(self::PREVIEW_SESSION_KEY);
-        if (is_array($preview) && isset($preview['token'])) {
+        if (is_array($preview) && is_string($preview['token'] ?? null)) {
             $this->previewStore->delete($preview['token']);
         }
 
+        $this->forgetPreviewState($request);
+    }
+
+    private function forgetPreviewState(Request $request): void
+    {
         $request->session()->forget(self::PREVIEW_SESSION_KEY);
         $request->session()->forget(self::PREVIEW_SEARCH_SESSION_KEY);
+        $request->session()->forget('member_import_preview_page');
         $request->session()->forget(self::DUPLICATE_DECISIONS_SESSION_KEY);
         $request->session()->forget(self::DUPLICATE_INDEX_SESSION_KEY);
+    }
+
+    private function redirectForUnavailablePreview(
+        Request $request,
+        ?string $message = null,
+    ): never {
+        $preview = $request->session()->get(self::PREVIEW_SESSION_KEY);
+        if (is_array($preview) && is_string($preview['token'] ?? null)) {
+            $this->previewStore->delete($preview['token']);
+        }
+        $this->forgetPreviewState($request);
+
+        $response = redirect()->route('dashboard')->with('import_preview_expired', true);
+        if ($message !== null) {
+            $response->with('import_recovery_message', $message);
+        }
+
+        throw new HttpResponseException($response);
     }
 
     private function stagedPath(string $token): string
@@ -493,13 +549,24 @@ class MemberImportController extends Controller
 
     private function removeStagedUpload(string $token): void
     {
-        if (! preg_match('/^[a-f0-9-]{36}$/i', $token)) {
-            return;
-        }
+        $this->previewStore->deleteStagedWorkbook($token);
+    }
 
-        $path = $this->stagedPath($token);
-        if (is_file($path) && ! File::delete($path)) {
-            throw new RuntimeException('Unable to remove a temporary member-import workbook.');
-        }
+    /**
+     * @return array<string, string>
+     */
+    private function duplicateDecisions(Request $request, string $token): array
+    {
+        $sessionDecisions = $request->session()->get(self::DUPLICATE_DECISIONS_SESSION_KEY, []);
+        $sessionDecisions = is_array($sessionDecisions)
+            ? array_filter($sessionDecisions, static fn ($decision): bool => in_array($decision, ['incoming', 'existing'], true))
+            : [];
+        $decisions = array_merge(
+            $sessionDecisions,
+            $this->operationStore->duplicateDecisions($token),
+        );
+        $request->session()->put(self::DUPLICATE_DECISIONS_SESSION_KEY, $decisions);
+
+        return $decisions;
     }
 }
