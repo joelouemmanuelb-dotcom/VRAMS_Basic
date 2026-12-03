@@ -12,6 +12,7 @@ FROM php:8.3-apache-bookworm
 
 WORKDIR /var/www/html
 
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         libfreetype6-dev \
@@ -23,7 +24,7 @@ RUN apt-get update \
         libonig-dev \
         libxml2-dev \
     && docker-php-ext-configure gd --with-freetype --with-jpeg \
-docker-php-ext-install dom \
+    && docker-php-ext-install dom \
     && docker-php-ext-install \
         pdo_pgsql \
         pdo_sqlite \
@@ -38,6 +39,7 @@ docker-php-ext-install dom \
         iconv \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+
 
 COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer
 COPY . .
