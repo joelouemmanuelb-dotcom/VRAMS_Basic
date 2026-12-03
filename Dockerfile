@@ -8,7 +8,7 @@ RUN npm ci
 COPY . .
 RUN npm run build
 
-FROM php:8.3-apache-bookworm
+FROM php:8.5-apache-bookworm
 
 WORKDIR /var/www/html
 
