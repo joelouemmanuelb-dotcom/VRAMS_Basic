@@ -136,7 +136,7 @@ class MemberImportService
 
             $excelImportStartedAt = $measurePerformance ? hrtime(true) : null;
             try {
-                Excel::import($import, $path);
+                Excel::import($import, $path, null, \Maatwebsite\Excel\Excel::XLSX);
             } finally {
                 if ($measurePerformance && $excelImportStartedAt !== null) {
                     $excelImportElapsedMs = (hrtime(true) - $excelImportStartedAt) / 1_000_000;
