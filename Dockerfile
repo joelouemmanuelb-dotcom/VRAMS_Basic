@@ -23,13 +23,13 @@ RUN apt-get update \
         libonig-dev \
         libxml2-dev \
     && docker-php-ext-configure gd --with-freetype --with-jpeg \
-    && docker-php-ext-install -j"$(nproc)" \
+docker-php-ext-install dom \
+    && docker-php-ext-install \
         pdo_pgsql \
         pdo_sqlite \
         gd \
         zip \
         mbstring \
-        dom \
         xml \
         simplexml \
         xmlreader \
