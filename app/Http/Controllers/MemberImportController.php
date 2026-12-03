@@ -6,6 +6,7 @@ use App\Exceptions\DuplicateReviewConflict;
 use App\Exceptions\ImportOperationAlreadyCompleted;
 use App\Exceptions\InvalidMemberImportPreview;
 use App\Models\Member;
+use App\Services\MemberImportInspectionLock;
 use App\Services\MemberImportOperationStore;
 use App\Services\MemberImportPreviewStore;
 use App\Services\MemberImportService;
@@ -35,6 +36,7 @@ class MemberImportController extends Controller
         private MemberImportService $imports,
         private MemberImportPreviewStore $previewStore,
         private MemberImportOperationStore $operationStore,
+        private MemberImportInspectionLock $inspectionLock,
     ) {}
 
     public function inspect(Request $request)
@@ -47,51 +49,61 @@ class MemberImportController extends Controller
             'file.mimes' => 'Only .xlsx Excel files are accepted.',
         ]);
 
-        $this->clearDiscovery($request);
-        $this->clearPreview($request);
-        $request->session()->forget(self::PREVIEW_SEARCH_SESSION_KEY);
-        $request->session()->forget(self::DUPLICATE_DECISIONS_SESSION_KEY);
-        $request->session()->forget(self::DUPLICATE_INDEX_SESSION_KEY);
-        $this->previewStore->cleanupExpired();
+        if (! $this->inspectionLock->acquire()) {
+            throw ValidationException::withMessages([
+                'file' => 'A workbook inspection is already running. Wait for it to finish before inspecting again.',
+            ]);
+        }
 
-        $discovery = $this->imports->discoverWorksheets($request->file('file'));
-        if (count($discovery['candidates']) === 1) {
-            $preview = $this->imports->previewWorksheet(
-                $request->file('file'),
-                $discovery['candidates'][0],
-                $validated['mode'],
-            );
-            $this->storePreview($request, $preview);
+        try {
+            $this->clearDiscovery($request);
+            $this->clearPreview($request);
+            $request->session()->forget(self::PREVIEW_SEARCH_SESSION_KEY);
+            $request->session()->forget(self::DUPLICATE_DECISIONS_SESSION_KEY);
+            $request->session()->forget(self::DUPLICATE_INDEX_SESSION_KEY);
+            $this->previewStore->cleanupExpired();
+
+            $discovery = $this->imports->discoverWorksheets($request->file('file'));
+            if (count($discovery['candidates']) === 1) {
+                $preview = $this->imports->previewWorksheet(
+                    $request->file('file'),
+                    $discovery['candidates'][0],
+                    $validated['mode'],
+                );
+                $this->storePreview($request, $preview);
+
+                return redirect()->route('dashboard');
+            }
+
+            $state = [
+                'mode' => $validated['mode'],
+                'candidates' => $discovery['candidates'],
+                'worksheets' => $discovery['worksheets'],
+                'message' => $discovery['candidates'] === []
+                    ? 'No worksheet contains all six required headers exactly once.'
+                    : null,
+            ];
+
+            if (count($discovery['candidates']) > 1) {
+                $token = (string) Str::uuid();
+                $directory = storage_path(self::STAGING_DIRECTORY);
+                File::ensureDirectoryExists($directory);
+                $request->file('file')->move($directory, $token.'.xlsx');
+                $uploadHash = hash_file('sha256', $this->stagedPath($token));
+                if (! is_string($uploadHash)) {
+                    $this->removeStagedUpload($token);
+                    throw new RuntimeException('Unable to verify the staged member-import workbook.');
+                }
+                $state['upload_token'] = $token;
+                $state['upload_hash'] = $uploadHash;
+            }
+
+            $request->session()->put(self::DISCOVERY_SESSION_KEY, $state);
 
             return redirect()->route('dashboard');
+        } finally {
+            $this->inspectionLock->release();
         }
-
-        $state = [
-            'mode' => $validated['mode'],
-            'candidates' => $discovery['candidates'],
-            'worksheets' => $discovery['worksheets'],
-            'message' => $discovery['candidates'] === []
-                ? 'No worksheet contains all six required headers exactly once.'
-                : null,
-        ];
-
-        if (count($discovery['candidates']) > 1) {
-            $token = (string) Str::uuid();
-            $directory = storage_path(self::STAGING_DIRECTORY);
-            File::ensureDirectoryExists($directory);
-            $request->file('file')->move($directory, $token.'.xlsx');
-            $uploadHash = hash_file('sha256', $this->stagedPath($token));
-            if (! is_string($uploadHash)) {
-                $this->removeStagedUpload($token);
-                throw new RuntimeException('Unable to verify the staged member-import workbook.');
-            }
-            $state['upload_token'] = $token;
-            $state['upload_hash'] = $uploadHash;
-        }
-
-        $request->session()->put(self::DISCOVERY_SESSION_KEY, $state);
-
-        return redirect()->route('dashboard');
     }
 
     public function selectWorksheet(Request $request)

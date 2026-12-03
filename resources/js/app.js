@@ -76,6 +76,39 @@ if (appendValidatedForm instanceof HTMLFormElement && appendConfirmation instanc
     });
 }
 
+document.querySelectorAll('form[data-inspect-form]').forEach((form) => {
+    if (!(form instanceof HTMLFormElement)) {
+        return;
+    }
+
+    form.addEventListener('submit', (event) => {
+        if (form.dataset.submitting === 'true') {
+            event.preventDefault();
+            return;
+        }
+
+        form.dataset.submitting = 'true';
+
+        const button = form.querySelector('[data-inspect-submit]');
+        const status = form.querySelector('[data-inspect-status]');
+
+        if (status instanceof HTMLElement) {
+            status.hidden = false;
+        }
+
+        if (button instanceof HTMLButtonElement) {
+            button.textContent = 'Inspecting workbook...';
+            button.setAttribute('aria-busy', 'true');
+            button.style.cursor = 'wait';
+            // Disable after this event so the browser still submits the form.
+            window.setTimeout(() => {
+                button.disabled = true;
+                button.style.opacity = '0.65';
+            }, 0);
+        }
+    });
+});
+
 const clearSessionForm = document.querySelector('#clear-session-form');
 const clearConfirmation = document.querySelector('#clear-session-confirmation');
 

@@ -81,22 +81,24 @@
     </dialog>
 
     <section id="import-workbooks" class="import-grid" aria-label="Excel imports">
-        <form class="import-card" action="{{ route('imports.inspect') }}" method="POST" enctype="multipart/form-data">
+        <form class="import-card" data-inspect-form action="{{ route('imports.inspect') }}" method="POST" enctype="multipart/form-data">
             @csrf
             <h2>Append Members</h2>
             <p>Inspect and validate the selected worksheet before appending members.</p>
             <input type="hidden" name="mode" value="append">
             <input type="file" name="file" accept=".xlsx" required>
-            <button type="submit" class="button primary">Inspect workbook</button>
+            <button type="submit" class="button primary" data-inspect-submit>Inspect workbook</button>
+            <p class="muted" data-inspect-status hidden role="status">Inspecting the workbook. Please wait and keep this page open.</p>
         </form>
 
-        <form class="import-card" action="{{ route('imports.inspect') }}" method="POST" enctype="multipart/form-data">
+        <form class="import-card" data-inspect-form action="{{ route('imports.inspect') }}" method="POST" enctype="multipart/form-data">
             @csrf
             <h2>Replace Members</h2>
             <p>Inspect and validate the selected worksheet before confirming replacement.</p>
             <input type="hidden" name="mode" value="replace">
             <input type="file" name="file" accept=".xlsx" required>
-            <button type="submit" class="button primary">Inspect workbook</button>
+            <button type="submit" class="button primary" data-inspect-submit>Inspect workbook</button>
+            <p class="muted" data-inspect-status hidden role="status">Inspecting the workbook. Please wait and keep this page open.</p>
         </form>
     </section>
 

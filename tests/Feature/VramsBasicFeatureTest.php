@@ -6,6 +6,7 @@ use App\Exports\AttendanceSessionExport;
 use App\Models\AttendanceRecord;
 use App\Models\AttendanceSession;
 use App\Models\Member;
+use App\Services\MemberImportInspectionLock;
 use App\Services\MemberImportPreviewStore;
 use App\Services\MemberImportService;
 use Carbon\Carbon;
@@ -3087,6 +3088,88 @@ class VramsBasicFeatureTest extends TestCase
         $this->assertSame(0, AttendanceSession::count());
         $this->assertSame(0, Member::count());
         $this->assertSame(0, AttendanceRecord::count());
+    }
+
+    public function test_overlapping_workbook_inspection_is_rejected_and_preserves_the_existing_preview(): void
+    {
+        $rows = [
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [1, '00001', 'Existing Member', 'MIGS', null, 'Updated'],
+        ];
+
+        $this->inspectWorkbook($this->makeWorkbook($rows))->assertRedirect(route('dashboard'));
+        $existingPreview = session('member_import_preview');
+        $this->assertIsArray($existingPreview);
+
+        $this->assertInspectionLockIsAvailable();
+
+        $inspection = app(MemberImportInspectionLock::class);
+        $this->assertTrue($inspection->acquire());
+
+        try {
+            $this->post(route('imports.inspect'), [
+                'file' => $this->makeWorkbook($rows),
+                'mode' => 'append',
+            ])->assertRedirect()
+                ->assertSessionHasErrors('file');
+
+            $this->assertSame($existingPreview['token'], session('member_import_preview')['token']);
+        } finally {
+            $inspection->release();
+        }
+
+        $this->assertInspectionLockIsAvailable();
+        $this->inspectWorkbook($this->makeWorkbook($rows))->assertRedirect(route('dashboard'));
+        $this->assertNotSame($existingPreview['token'], session('member_import_preview')['token']);
+        $this->assertInspectionLockIsAvailable();
+    }
+
+    public function test_inspection_lock_is_released_after_a_failure_and_a_later_inspection_succeeds(): void
+    {
+        $rows = [
+            ['No.', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [1, '00001', 'Existing Member', 'MIGS', null, 'Updated'],
+        ];
+        $realImports = app(MemberImportService::class);
+        $inspectionAttempt = 0;
+        $failingImports = \Mockery::mock(MemberImportService::class);
+        $failingImports->shouldReceive('discoverWorksheets')
+            ->twice()
+            ->andReturnUsing(function ($file) use ($realImports, &$inspectionAttempt): array {
+                if ($inspectionAttempt++ === 0) {
+                    throw new \RuntimeException('Simulated workbook inspection failure.');
+                }
+
+                return $realImports->discoverWorksheets($file);
+            });
+        $failingImports->shouldReceive('previewWorksheet')
+            ->once()
+            ->andReturnUsing(function (...$arguments) use ($realImports): array {
+                return $realImports->previewWorksheet(...$arguments);
+            });
+        $this->app->instance(MemberImportService::class, $failingImports);
+
+        $this->post(route('imports.inspect'), [
+            'file' => $this->makeWorkbook($rows),
+            'mode' => 'append',
+        ])->assertStatus(500);
+
+        $this->assertInspectionLockIsAvailable();
+
+        $this->inspectWorkbook($this->makeWorkbook($rows))->assertRedirect(route('dashboard'));
+        $this->assertIsArray(session('member_import_preview'));
+        $this->assertInspectionLockIsAvailable();
+    }
+
+    private function assertInspectionLockIsAvailable(): void
+    {
+        $inspection = app(MemberImportInspectionLock::class);
+        $acquired = $inspection->acquire();
+        if ($acquired) {
+            $inspection->release();
+        }
+
+        $this->assertTrue($acquired);
     }
 
     private function clearConfirmationToken(): string
