@@ -14,6 +14,13 @@ class DashboardStatisticsTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $this->withSession(['vrams_access_role' => 'admin']);
+    }
+
     public function test_dashboard_calculates_statistics_for_marked_members_in_the_active_session_with_one_aggregate_query(): void
     {
         $activeSession = AttendanceSession::create([

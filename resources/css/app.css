@@ -129,3 +129,28 @@ nav[role="navigation"] { margin-top: 14px; }
     .filters { grid-template-columns: 1fr; }
     .stat-card { min-height: 88px; }
 }
+
+.access-page { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
+.access-panel { width: min(980px, 100%); padding: 28px; background: white; border: 1px solid #dde4ef; border-radius: 16px; box-shadow: 0 12px 36px rgba(15, 23, 42, .08); }
+.access-heading { margin-bottom: 24px; }
+.access-heading h1 { margin: 4px 0 8px; font-size: 32px; }
+.access-heading > p:last-child { margin: 0; }
+.access-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.access-card { display: flex; flex-direction: column; align-items: stretch; gap: 10px; padding: 18px; border: 1px solid #dde4ef; border-radius: 12px; }
+.access-card h2 { margin: 0; font-size: 20px; }
+.access-card p { flex: 1; margin: 0 0 4px; color: #64748b; }
+.access-card label { font-size: 13px; font-weight: 700; color: #475569; }
+.access-card input { width: 100%; }
+.access-card .button { width: 100%; }
+.guest-access { grid-column: 1 / -1; background: #f8fafc; }
+.access-indicator { display: flex; align-items: center; gap: 12px; }
+.access-indicator form { margin: 0; }
+.access-role { padding: 7px 10px; border-radius: 999px; background: #e2e8f0; color: #334155; font-size: 13px; font-weight: 700; }
+@media (max-width: 720px) {
+    .access-page { padding: 14px; }
+    .access-panel { padding: 18px; }
+    .access-options { grid-template-columns: 1fr; }
+    .guest-access { grid-column: auto; }
+    .access-indicator { align-items: stretch; flex-direction: column; }
+    .access-indicator .button { width: 100%; }
+}

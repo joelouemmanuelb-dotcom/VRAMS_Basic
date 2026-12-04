@@ -1,3 +1,8 @@
+
+@php
+    $isGuest = ($accessRole ?? null) === 'guest';
+@endphp
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -14,11 +19,19 @@
             <p class="eyebrow">Cooperative Attendance</p>
             <h1>VRAMS Basic</h1>
         </div>
+        <div class="access-indicator">
+            <span class="access-role">{{ ucfirst($accessRole) }} mode</span>
+            <form action="{{ route('access.leave') }}" method="POST">
+                @csrf
+                <button type="submit" class="button secondary">Leave mode</button>
+            </form>
+        </div>
     </header>
 
     @if(session('success'))
         <div class="alert success">{{ session('success') }}</div>
     @endif
+    @if($isAdmin)
     @if($appendSummary = session('append_summary'))
         <section class="preview-panel" aria-label="Append result summary">
             <h2>Append result summary</h2>
@@ -320,6 +333,9 @@
         </section>
     @endif
 
+    @endif
+
+    @if($canManageAttendance)
     <section class="stats-grid" aria-label="Attendance statistics">
         @php
             $cards = [
@@ -346,9 +362,10 @@
             @endif
         @endforeach
     </section>
+    @endif
 
     <section class="table-section">
-        @if(!$activeSession)
+        @if(!$activeSession && !$isGuest)
             <p class="empty-state">There is no active attendance session. Import a valid member worksheet to create a new default session with Unmarked attendance.</p>
         @endif
         <form class="filters" method="GET" action="{{ route('dashboard') }}">
@@ -364,7 +381,7 @@
                     <option value="Non-MIGS" @selected(request('status') === 'Non-MIGS')>Non-MIGS</option>
                 </select>
             </label>
-            @if($activeSession)
+            @if($activeSession && $canManageAttendance)
                 <label>
                     Attendance
                     <select name="attendance">
@@ -386,24 +403,25 @@
             <table>
                 <thead>
                 <tr>
-                    <th>No.</th>
+                    @if(!$isGuest)<th>No.</th>@endif
                     <th>MemberID</th>
                     <th>Name</th>
                     <th>Status</th>
                     <th>Room No.</th>
                     <th>Remarks</th>
-                    <th>Attendance</th>
+                    @if(!$isGuest)<th>Attendance</th>@endif
                 </tr>
                 </thead>
                 <tbody>
                 @forelse($members as $member)
                     <tr>
-                        <td>{{ $member->record_number }}</td>
+                        @if(!$isGuest)<td>{{ $member->record_number }}</td>@endif
                         <td>{{ $member->member_id }}</td>
                         <td>{{ $member->name }}</td>
                         <td><span class="status {{ $member->status === 'MIGS' ? 'migs' : 'non-migs' }}">{{ $member->status }}</span></td>
                         <td>{{ $member->room_number ?? '-' }}</td>
                         <td>{{ $member->remarks ?? '-' }}</td>
+                        @if(!$isGuest)
                         <td>
                             @if($activeSession)
                                 <div class="attendance-controls" data-member-id="{{ $member->id }}">
@@ -414,9 +432,10 @@
                                 <span class="muted">No active session</span>
                             @endif
                         </td>
+                        @endif
                     </tr>
                 @empty
-                    <tr><td colspan="7" class="empty">No members found.</td></tr>
+                    <tr><td colspan="{{ $isGuest ? 5 : 7 }}" class="empty">No members found.</td></tr>
                 @endforelse
                 </tbody>
             </table>

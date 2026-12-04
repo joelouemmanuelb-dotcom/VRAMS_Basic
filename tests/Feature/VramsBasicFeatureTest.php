@@ -40,6 +40,8 @@ class VramsBasicFeatureTest extends TestCase
     {
         parent::setUp();
 
+        $this->withSession(['vrams_access_role' => 'admin']);
+
         $this->activeSession = AttendanceSession::create([
             'name' => 'Default Attendance Session',
             'is_active' => true,

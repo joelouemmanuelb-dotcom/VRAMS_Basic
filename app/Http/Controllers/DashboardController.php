@@ -22,21 +22,30 @@ class DashboardController extends Controller
 
     public function index(Request $request)
     {
-        $this->previewStore->cleanupExpired();
-        $clearConfirmationToken = $this->operationStore->issueClearConfirmation(
-            $this->registerState->currentVersion(),
-        );
+        $role = $request->session()->get('vrams_access_role');
+        $isAdmin = $role === 'admin';
+        $canManageAttendance = in_array($role, ['admin', 'staff'], true);
+
+        if ($isAdmin) {
+            $this->previewStore->cleanupExpired();
+            $clearConfirmationToken = $this->operationStore->issueClearConfirmation(
+                $this->registerState->currentVersion(),
+            );
+        } else {
+            $clearConfirmationToken = null;
+        }
+
         $session = AttendanceSession::where('is_active', true)->first();
 
         $baseQuery = Member::query();
-        if ($session) {
+        if ($session && $canManageAttendance) {
             $baseQuery->leftJoin('attendance_records', function ($join) use ($session) {
                 $join->on('attendance_records.member_id', '=', 'members.id')
                     ->where('attendance_records.attendance_session_id', '=', $session->id);
             });
         }
 
-        $card = $request->string('card')->toString();
+        $card = $canManageAttendance ? $request->string('card')->toString() : '';
         $cardFilters = [
             'present' => ['attendance_status' => 'present'],
             'absent' => ['attendance_status' => 'absent'],
@@ -47,7 +56,7 @@ class DashboardController extends Controller
         ];
 
         $membersQuery = clone $baseQuery;
-        if ($session) {
+        if ($session && $canManageAttendance) {
             $membersQuery->select(
                 'members.*',
                 'attendance_records.attendance_status',
@@ -69,7 +78,7 @@ class DashboardController extends Controller
         }
 
         $attendance = $request->string('attendance')->toString();
-        if (in_array($attendance, ['present', 'absent', 'unmarked'], true) && $session) {
+        if (in_array($attendance, ['present', 'absent', 'unmarked'], true) && $session && $canManageAttendance) {
             if ($attendance === 'unmarked') {
                 $membersQuery->whereNull('attendance_records.attendance_status');
             } else {
@@ -102,7 +111,7 @@ class DashboardController extends Controller
             'absent_non_migs' => 0,
         ];
 
-        if ($session) {
+        if ($session && $canManageAttendance) {
             $attendanceStats = AttendanceRecord::query()
                 ->join('members', 'members.id', '=', 'attendance_records.member_id')
                 ->where('attendance_records.attendance_session_id', $session->id)
@@ -138,108 +147,119 @@ class DashboardController extends Controller
             ];
         }
 
-        $importDiscovery = $request->session()->get('member_import_discovery');
-        $importPreview = $request->session()->get('member_import_preview');
+        $importDiscovery = null;
+        $importPreview = null;
         $previewRows = null;
-        $previewAvailable = true;
+        $previewAvailable = false;
         $importPreviewExpired = false;
         $duplicateReviewCount = 0;
         $duplicateUnresolvedCount = 0;
         $appendAvailable = false;
-        $duplicateDecisions = $request->session()->get('member_import_duplicate_decisions', []);
-        $duplicateDecisions = is_array($duplicateDecisions) ? $duplicateDecisions : [];
 
-        if (is_array($importDiscovery)) {
-            $uploadToken = $importDiscovery['upload_token'] ?? null;
-            $discoveryValid = in_array($importDiscovery['mode'] ?? null, ['append', 'replace'], true)
-                && is_array($importDiscovery['candidates'] ?? null)
-                && array_is_list($importDiscovery['candidates'])
-                && is_array($importDiscovery['worksheets'] ?? null)
-                && array_is_list($importDiscovery['worksheets']);
+        if ($isAdmin) {
+            $importDiscovery = $request->session()->get('member_import_discovery');
+            $importPreview = $request->session()->get('member_import_preview');
+            $previewRows = null;
+            $previewAvailable = true;
+            $importPreviewExpired = false;
+            $duplicateReviewCount = 0;
+            $duplicateUnresolvedCount = 0;
+            $appendAvailable = false;
+            $duplicateDecisions = $request->session()->get('member_import_duplicate_decisions', []);
+            $duplicateDecisions = is_array($duplicateDecisions) ? $duplicateDecisions : [];
 
-            if ($discoveryValid && count($importDiscovery['candidates']) > 1) {
-                try {
-                    if (! is_string($uploadToken) || ! is_string($importDiscovery['upload_hash'] ?? null)) {
-                        throw new InvalidMemberImportPreview('The worksheet-selection metadata is incomplete.');
+            if (is_array($importDiscovery)) {
+                $uploadToken = $importDiscovery['upload_token'] ?? null;
+                $discoveryValid = in_array($importDiscovery['mode'] ?? null, ['append', 'replace'], true)
+                    && is_array($importDiscovery['candidates'] ?? null)
+                    && array_is_list($importDiscovery['candidates'])
+                    && is_array($importDiscovery['worksheets'] ?? null)
+                    && array_is_list($importDiscovery['worksheets']);
+
+                if ($discoveryValid && count($importDiscovery['candidates']) > 1) {
+                    try {
+                        if (! is_string($uploadToken) || ! is_string($importDiscovery['upload_hash'] ?? null)) {
+                            throw new InvalidMemberImportPreview('The worksheet-selection metadata is incomplete.');
+                        }
+                        $this->previewStore->validateStagedWorkbook($uploadToken, $importDiscovery['upload_hash']);
+                    } catch (InvalidMemberImportPreview) {
+                        $discoveryValid = false;
                     }
-                    $this->previewStore->validateStagedWorkbook($uploadToken, $importDiscovery['upload_hash']);
-                } catch (InvalidMemberImportPreview) {
+                } elseif ($discoveryValid && $uploadToken !== null) {
                     $discoveryValid = false;
                 }
-            } elseif ($discoveryValid && $uploadToken !== null) {
-                $discoveryValid = false;
-            }
 
-            if (! $discoveryValid) {
-                if (is_string($uploadToken)) {
-                    $this->previewStore->deleteStagedWorkbook($uploadToken);
+                if (! $discoveryValid) {
+                    if (is_string($uploadToken)) {
+                        $this->previewStore->deleteStagedWorkbook($uploadToken);
+                    }
+                    $request->session()->forget('member_import_discovery');
+                    $importDiscovery = null;
+                    $importPreviewExpired = true;
                 }
-                $request->session()->forget('member_import_discovery');
-                $importDiscovery = null;
-                $importPreviewExpired = true;
             }
-        }
 
-        if (is_array($importPreview)) {
-            try {
-                $this->previewStore->validatePreview($importPreview);
-            } catch (InvalidMemberImportPreview) {
-                $this->clearMissingPreview($request, $importPreview['token'] ?? null);
-                $importPreview = null;
-                $previewAvailable = false;
-                $importPreviewExpired = true;
+            if (is_array($importPreview)) {
+                try {
+                    $this->previewStore->validatePreview($importPreview);
+                } catch (InvalidMemberImportPreview) {
+                    $this->clearMissingPreview($request, $importPreview['token'] ?? null);
+                    $importPreview = null;
+                    $previewAvailable = false;
+                    $importPreviewExpired = true;
+                }
             }
-        }
 
-        if (is_array($importPreview)) {
-            try {
-                $perPage = 50;
-                $page = max(1, (int) $request->query('preview_page', 1));
-                $request->session()->put('member_import_preview_page', $page);
-                $previewPage = $this->previewStore->page(
-                    $importPreview['token'],
-                    (string) $request->session()->get('member_import_preview_search', ''),
-                    $page,
-                    $perPage,
-                );
-                $previewAvailable = $previewPage['available'];
-                if ($previewAvailable) {
-                    $previewRows = new LengthAwarePaginator(
-                        $previewPage['items'],
-                        $previewPage['total'],
-                        $perPage,
+            if (is_array($importPreview)) {
+                try {
+                    $perPage = 50;
+                    $page = max(1, (int) $request->query('preview_page', 1));
+                    $request->session()->put('member_import_preview_page', $page);
+                    $previewPage = $this->previewStore->page(
+                        $importPreview['token'],
+                        (string) $request->session()->get('member_import_preview_search', ''),
                         $page,
-                        [
-                            'path' => route('dashboard'),
-                            'pageName' => 'preview_page',
-                        ],
+                        $perPage,
                     );
-                    $previewRows->withQueryString();
+                    $previewAvailable = $previewPage['available'];
+                    if ($previewAvailable) {
+                        $previewRows = new LengthAwarePaginator(
+                            $previewPage['items'],
+                            $previewPage['total'],
+                            $perPage,
+                            $page,
+                            [
+                                'path' => route('dashboard'),
+                                'pageName' => 'preview_page',
+                            ],
+                        );
+                        $previewRows->withQueryString();
+                    }
+                    if ($importPreview['mode'] === 'append' && $previewAvailable) {
+                        $duplicateReviewCount = $this->previewStore->duplicateCount($importPreview['token']);
+                        $persistedDecisions = $this->operationStore->duplicateDecisions($importPreview['token']);
+                        $duplicateDecisions = array_merge($duplicateDecisions, $persistedDecisions);
+                        $request->session()->put('member_import_duplicate_decisions', $duplicateDecisions);
+                        $appendAvailable = $importPreview['total_records'] > 0
+                            && $importPreview['errors'] === []
+                            && ($importPreview['append_validated_completed'] ?? false) !== true
+                            && $previewAvailable;
+                        $resolvedIds = array_filter(
+                            $duplicateDecisions,
+                            static fn ($decision): bool => in_array($decision, ['incoming', 'existing'], true),
+                        );
+                        $duplicateUnresolvedCount = max(0, $duplicateReviewCount - count($resolvedIds));
+                    }
+                } catch (InvalidMemberImportPreview) {
+                    $this->clearMissingPreview($request, $importPreview['token']);
+                    $importPreview = null;
+                    $previewRows = null;
+                    $previewAvailable = false;
+                    $duplicateReviewCount = 0;
+                    $duplicateUnresolvedCount = 0;
+                    $appendAvailable = false;
+                    $importPreviewExpired = true;
                 }
-                if ($importPreview['mode'] === 'append' && $previewAvailable) {
-                    $duplicateReviewCount = $this->previewStore->duplicateCount($importPreview['token']);
-                    $persistedDecisions = $this->operationStore->duplicateDecisions($importPreview['token']);
-                    $duplicateDecisions = array_merge($duplicateDecisions, $persistedDecisions);
-                    $request->session()->put('member_import_duplicate_decisions', $duplicateDecisions);
-                    $appendAvailable = $importPreview['total_records'] > 0
-                        && $importPreview['errors'] === []
-                        && ($importPreview['append_validated_completed'] ?? false) !== true
-                        && $previewAvailable;
-                    $resolvedIds = array_filter(
-                        $duplicateDecisions,
-                        static fn ($decision): bool => in_array($decision, ['incoming', 'existing'], true),
-                    );
-                    $duplicateUnresolvedCount = max(0, $duplicateReviewCount - count($resolvedIds));
-                }
-            } catch (InvalidMemberImportPreview) {
-                $this->clearMissingPreview($request, $importPreview['token']);
-                $importPreview = null;
-                $previewRows = null;
-                $previewAvailable = false;
-                $duplicateReviewCount = 0;
-                $duplicateUnresolvedCount = 0;
-                $appendAvailable = false;
-                $importPreviewExpired = true;
             }
         }
 
@@ -257,6 +277,9 @@ class DashboardController extends Controller
             'activeSession' => $session,
             'importPreviewExpired' => $importPreviewExpired,
             'clearConfirmationToken' => $clearConfirmationToken,
+            'accessRole' => $role,
+            'isAdmin' => $isAdmin,
+            'canManageAttendance' => $canManageAttendance,
         ]);
     }
 
