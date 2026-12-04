@@ -35,7 +35,7 @@ class AccessControlTest extends TestCase
             'code' => 'admin-test-code',
         ])->assertRedirect(route('dashboard'));
 
-        $this->get(route('dashboard'))->assertOk()->assertSee('Admin mode')->assertSee('Clear session and member register');
+        $this->get(route('dashboard'))->assertOk()->assertSee('Admin mode')->assertSee('Clear Data');
 
         $this->patch(route('attendance.update', $member), [
             'attendance_status' => 'present',
@@ -61,7 +61,7 @@ class AccessControlTest extends TestCase
             'code' => 'staff-test-code',
         ])->assertRedirect(route('dashboard'));
 
-        $this->get(route('dashboard'))->assertOk()->assertSee('Staff mode')->assertDontSee('Clear session and member register');
+        $this->get(route('dashboard'))->assertOk()->assertSee('Staff mode')->assertDontSee('Clear Data');
 
         $this->patch(route('attendance.update', $member), [
             'attendance_status' => 'absent',
@@ -90,7 +90,7 @@ class AccessControlTest extends TestCase
             ->assertDontSee('Attendance</th>', false)
             ->assertDontSee('Present</button>', false)
             ->assertDontSee('Absent</button>', false)
-            ->assertDontSee('Clear session and member register');
+            ->assertDontSee('Clear Data');
 
         $member = Member::firstOrFail();
         $this->patch(route('attendance.update', $member), [

@@ -38,7 +38,7 @@
                 <p>Manage member imports, attendance sessions, exports, and attendance.</p>
                 <label for="admin-code">Admin security code</label>
                 <input id="admin-code" type="password" name="code" autocomplete="off" required>
-                <button class="button primary" type="submit">Enter as Admin</button>
+                <button class="button primary" type="submit">Log In</button>
             </form>
 
             <form class="access-card" action="{{ route('access.authenticate') }}" method="POST">
@@ -48,14 +48,14 @@
                 <p>View the register and mark members Present or Absent.</p>
                 <label for="staff-code">Staff security code</label>
                 <input id="staff-code" type="password" name="code" autocomplete="off" required>
-                <button class="button primary" type="submit">Enter as Staff</button>
+                <button class="button primary" type="submit">Log In</button>
             </form>
 
             <form class="access-card guest-access" action="{{ route('access.guest') }}" method="POST">
                 @csrf
                 <h2>Guest Access</h2>
                 <p>Look up member names, membership status, room numbers, and remarks. View-only access.</p>
-                <button class="button secondary" type="submit">Continue as Guest</button>
+                <button class="button secondary" type="submit">Log In as Guest</button>
             </form>
         </div>
     </section>

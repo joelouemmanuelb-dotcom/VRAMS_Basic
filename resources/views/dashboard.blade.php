@@ -27,7 +27,7 @@
             <span class="access-role">{{ ucfirst($accessRole) }} mode</span>
             <form action="{{ route('access.leave') }}" method="POST">
                 @csrf
-                <button type="submit" class="button secondary">Leave mode</button>
+                <button type="submit" class="button secondary">Log Out</button>
             </form>
         </div>
     </header>
@@ -71,13 +71,13 @@
             <div>
                 <strong>Active session:</strong> {{ $activeSession->name }}
             </div>
-            <a class="button primary" href="{{ route('attendance.export') }}">Export Attendance</a>
+            <a class="button primary" href="{{ route('attendance.export') }}">Export Data</a>
         @endif
         <form id="clear-session-form" action="{{ route('attendance.clear') }}" method="POST">
             @csrf
             <input type="hidden" name="confirm_clear" value="0">
             <input type="hidden" name="clear_token" value="{{ $clearConfirmationToken }}">
-            <button type="submit" class="button danger">Clear session and member register</button>
+            <button type="submit" class="button danger">Clear Data</button>
         </form>
     </section>
 
@@ -104,7 +104,7 @@
             <p>Inspect and validate the selected worksheet before appending members.</p>
             <input type="hidden" name="mode" value="append">
             <input type="file" name="file" accept=".xlsx" required>
-            <button type="submit" class="button primary" data-inspect-submit>Inspect workbook</button>
+            <button type="submit" class="button primary" data-inspect-submit>View File</button>
             <p class="muted" data-inspect-status hidden role="status">Inspecting the workbook. Please wait and keep this page open.</p>
         </form>
 
@@ -114,7 +114,7 @@
             <p>Inspect and validate the selected worksheet before confirming replacement.</p>
             <input type="hidden" name="mode" value="replace">
             <input type="file" name="file" accept=".xlsx" required>
-            <button type="submit" class="button primary" data-inspect-submit>Inspect workbook</button>
+            <button type="submit" class="button primary" data-inspect-submit>View File</button>
             <p class="muted" data-inspect-status hidden role="status">Inspecting the workbook. Please wait and keep this page open.</p>
         </form>
     </section>
