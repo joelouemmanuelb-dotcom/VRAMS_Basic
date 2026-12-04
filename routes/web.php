@@ -12,8 +12,10 @@ Route::post('/access/authenticate', [AccessController::class, 'authenticate'])->
 Route::post('/access/guest', [AccessController::class, 'guest'])->name('access.guest');
 Route::post('/access/leave', [AccessController::class, 'leave'])->name('access.leave');
 
+
 Route::middleware('access:admin,staff,guest')->group(function () {
     Route::get('/', [DashboardController::class, 'index'])->name('dashboard');
+    Route::view('/about', 'about')->name('about');
 });
 
 Route::middleware('access:admin,staff')->group(function () {

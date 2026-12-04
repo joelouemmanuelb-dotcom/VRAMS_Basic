@@ -13,7 +13,14 @@
             <p class="eyebrow">Append Import</p>
             <h1>Duplicate Review</h1>
         </div>
-        <a class="button secondary" href="{{ route('dashboard', ['preview_page' => session('member_import_preview_page', 1)]) }}">Back to preview</a>
+        <div class="topbar-actions">
+    <button type="button" class="button secondary" data-theme-toggle>
+        🌙 Dark mode
+    </button>
+    <a class="button secondary" href="{{ route('dashboard', ['preview_page' => session('member_import_preview_page', 1)]) }}">
+        Back to preview
+    </a>
+</div>
     </header>
 
     <section class="duplicate-review-panel">

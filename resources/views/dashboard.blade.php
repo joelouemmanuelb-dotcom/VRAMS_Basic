@@ -20,6 +20,10 @@
             <h1>VRAMS Basic</h1>
         </div>
         <div class="access-indicator">
+                <button type="button" class="button secondary" data-theme-toggle>
+               🌙 Dark mode
+               </button>
+            <a class="button secondary" href="{{ route('about') }}">About Us</a>
             <span class="access-role">{{ ucfirst($accessRole) }} mode</span>
             <form action="{{ route('access.leave') }}" method="POST">
                 @csrf

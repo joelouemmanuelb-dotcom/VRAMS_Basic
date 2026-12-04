@@ -1,4 +1,4 @@
-//
+
 const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content;
 
 document.querySelectorAll('.attendance-controls').forEach((controls) => {
@@ -100,7 +100,7 @@ document.querySelectorAll('form[data-inspect-form]').forEach((form) => {
             button.textContent = 'Inspecting workbook...';
             button.setAttribute('aria-busy', 'true');
             button.style.cursor = 'wait';
-            // Disable after this event so the browser still submits the form.
+
             window.setTimeout(() => {
                 button.disabled = true;
                 button.style.opacity = '0.65';
@@ -140,6 +140,7 @@ if (clearSessionForm instanceof HTMLFormElement && clearConfirmation instanceof 
     cancelButton?.addEventListener('click', () => {
         clearConfirmation.close();
         clearSessionForm.dataset.confirmed = 'false';
+
         if (confirmationInput instanceof HTMLInputElement) {
             confirmationInput.value = '0';
         }
@@ -151,10 +152,58 @@ if (clearSessionForm instanceof HTMLFormElement && clearConfirmation instanceof 
         }
 
         clearSessionForm.dataset.confirmed = 'true';
+
         if (confirmationInput instanceof HTMLInputElement) {
             confirmationInput.value = '1';
         }
+
         clearConfirmation.close();
         clearSessionForm.requestSubmit();
     });
 }
+
+// Theme preference
+const themeStorageKey = 'vrams-basic-theme';
+
+function applyTheme(theme) {
+    const selectedTheme = theme === 'dark' ? 'dark' : 'light';
+
+    document.documentElement.dataset.theme = selectedTheme;
+
+    document.querySelectorAll('[data-theme-toggle]').forEach((button) => {
+        button.textContent = selectedTheme === 'dark'
+            ? '☀️ Light mode'
+            : '🌙 Dark mode';
+
+        button.setAttribute(
+            'aria-label',
+            selectedTheme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'
+        );
+    });
+}
+
+let savedTheme = 'light';
+
+try {
+    savedTheme = localStorage.getItem(themeStorageKey) || 'light';
+} catch (error) {
+    // Keep light mode if browser storage is unavailable.
+}
+
+applyTheme(savedTheme);
+
+document.querySelectorAll('[data-theme-toggle]').forEach((button) => {
+    button.addEventListener('click', () => {
+        const nextTheme = document.documentElement.dataset.theme === 'dark'
+            ? 'light'
+            : 'dark';
+
+        applyTheme(nextTheme);
+
+        try {
+            localStorage.setItem(themeStorageKey, nextTheme);
+        } catch (error) {
+            // Theme still changes for the current page.
+        }
+    });
+});

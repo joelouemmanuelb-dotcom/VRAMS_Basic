@@ -14,6 +14,9 @@
             <p class="eyebrow">Cooperative Attendance</p>
             <h1>VRAMS Basic</h1>
             <p class="muted">Choose how you want to access the member register.</p>
+            <button type="button" class="button secondary" data-theme-toggle>
+          🌙 Dark mode
+            </button>
         </header>
 
         @if(session('success'))
