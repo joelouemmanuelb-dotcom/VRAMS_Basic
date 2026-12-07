@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\View\View;
 
@@ -25,7 +26,9 @@ class AccessController extends Controller
             'code' => ['required', 'string'],
         ]);
 
-        $hash = config('access.'.($validated['role'] === 'admin' ? 'admin_code_hash' : 'staff_code_hash'));
+        $hash = DB::table('access_credentials')
+            ->where('role', $validated['role'])
+            ->value('password_hash');
 
         if (! is_string($hash) || $hash === '' || ! Hash::check($validated['code'], $hash)) {
             return back()
@@ -49,9 +52,10 @@ class AccessController extends Controller
 
     public function leave(Request $request): RedirectResponse
     {
-        $request->session()->forget('vrams_access_role');
-        $request->session()->regenerate();
+    $request->session()->invalidate();
+    $request->session()->regenerateToken();
 
-        return redirect()->route('access.show')->with('success', 'You have left the current access mode.');
+    return redirect()->route('access.show')->with('success', 'You have left the current access mode.');
     }
+
 }

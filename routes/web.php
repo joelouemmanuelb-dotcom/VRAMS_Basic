@@ -6,6 +6,7 @@ use App\Http\Controllers\AttendanceSessionController;
 use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\MemberImportController;
 use Illuminate\Support\Facades\Route;
+use App\Http\Controllers\ChangePasswordController;
 
 Route::get('/access', [AccessController::class, 'show'])->name('access.show');
 Route::post('/access/authenticate', [AccessController::class, 'authenticate'])->name('access.authenticate');
@@ -20,6 +21,11 @@ Route::middleware('access:admin,staff,guest')->group(function () {
 
 Route::middleware('access:admin,staff')->group(function () {
     Route::patch('/members/{member}/attendance', [AttendanceController::class, 'update'])->name('attendance.update');
+
+    // Change Password
+    Route::get('/change-password', [ChangePasswordController::class, 'show'])->name('password.change');
+    Route::post('/change-password/verify', [ChangePasswordController::class, 'verify'])->name('password.verify');
+    Route::post('/change-password/update', [ChangePasswordController::class, 'update'])->name('password.update');
 });
 
 Route::middleware('access:admin')->group(function () {

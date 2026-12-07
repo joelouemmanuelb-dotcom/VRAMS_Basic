@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Models\AttendanceSession;
 use App\Models\Member;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Tests\TestCase;
 
@@ -12,15 +13,26 @@ class AccessControlTest extends TestCase
 {
     use RefreshDatabase;
 
+
     protected function setUp(): void
     {
-        parent::setUp();
+    parent::setUp();
 
-        config([
-            'access.admin_code_hash' => Hash::make('admin-test-code'),
-            'access.staff_code_hash' => Hash::make('staff-test-code'),
-        ]);
+    foreach ([
+        'admin' => 'admin-test-code',
+        'staff' => 'staff-test-code',
+        ] as $role => $code) {
+        DB::table('access_credentials')->updateOrInsert(
+            ['role' => $role],
+            [
+                'password_hash' => Hash::make($code),
+                'updated_at' => now(),
+                'created_at' => now(),
+            ]
+           );
+      }
     }
+
 
     public function test_admin_code_grants_admin_access_and_admin_can_mark_attendance(): void
     {
@@ -35,7 +47,12 @@ class AccessControlTest extends TestCase
             'code' => 'admin-test-code',
         ])->assertRedirect(route('dashboard'));
 
-        $this->get(route('dashboard'))->assertOk()->assertSee('Admin mode')->assertSee('Clear Data');
+        $this->get(route('dashboard'))
+            ->assertOk()
+            ->assertSee('Admin mode')
+            ->assertSee('Clear Data')
+            ->assertHeader('Cache-Control', 'max-age=0, must-revalidate, no-cache, no-store, private')
+            ->assertHeader('Pragma', 'no-cache');
 
         $this->patch(route('attendance.update', $member), [
             'attendance_status' => 'present',
@@ -61,7 +78,10 @@ class AccessControlTest extends TestCase
             'code' => 'staff-test-code',
         ])->assertRedirect(route('dashboard'));
 
-        $this->get(route('dashboard'))->assertOk()->assertSee('Staff mode')->assertDontSee('Clear Data');
+        $this->get(route('dashboard'))
+            ->assertOk()
+            ->assertSee('Staff mode')
+            ->assertDontSee('Clear Data');
 
         $this->patch(route('attendance.update', $member), [
             'attendance_status' => 'absent',
@@ -93,6 +113,7 @@ class AccessControlTest extends TestCase
             ->assertDontSee('Clear Data');
 
         $member = Member::firstOrFail();
+
         $this->patch(route('attendance.update', $member), [
             'attendance_status' => 'present',
         ])->assertForbidden();
@@ -108,13 +129,20 @@ class AccessControlTest extends TestCase
         $this->get(route('dashboard'))->assertRedirect(route('access.show'));
     }
 
-    public function test_leaving_access_mode_removes_the_role_from_the_session(): void
+    public function test_leaving_access_mode_invalidates_the_session(): void
     {
-        $this->withSession(['vrams_access_role' => 'guest']);
+        $this->withSession([
+            'vrams_access_role' => 'guest',
+            'test_session_value' => 'should-be-removed',
+        ]);
 
-        $this->post(route('access.leave'))->assertRedirect(route('access.show'));
+        $this->post(route('access.leave'))
+            ->assertRedirect(route('access.show'))
+            ->assertSessionMissing('vrams_access_role')
+            ->assertSessionMissing('test_session_value');
 
-        $this->get(route('dashboard'))->assertRedirect(route('access.show'));
+        $this->get(route('dashboard'))
+            ->assertRedirect(route('access.show'));
     }
 
     private function createMember(): Member

@@ -14,23 +14,37 @@
 </head>
 <body>
 <main class="dashboard">
-    <header class="topbar">
-        <div>
-            <p class="eyebrow">Cooperative Attendance</p>
-            <h1>VRAMS Basic</h1>
-        </div>
-        <div class="access-indicator">
-                <button type="button" class="button secondary" data-theme-toggle>
-               🌙 Dark mode
-               </button>
-            <a class="button secondary" href="{{ route('about') }}">About Us</a>
-            <span class="access-role">{{ ucfirst($accessRole) }} mode</span>
-            <form action="{{ route('access.leave') }}" method="POST">
-                @csrf
-                <button type="submit" class="button secondary">Log Out</button>
-            </form>
-        </div>
-    </header>
+
+<header class="topbar">
+    <div>
+        <p class="eyebrow">Cooperative Attendance</p>
+        <h1>VRAMS Basic</h1>
+    </div>
+
+    <div class="access-indicator">
+        <button type="button" class="button secondary" data-theme-toggle>
+            🌙 Dark mode
+        </button>
+
+        <a class="button secondary" href="{{ route('about') }}">
+            About Us
+        </a>
+
+        @if (in_array($accessRole, ['admin', 'staff'], true))
+            <a class="button secondary" href="{{ route('password.change') }}">
+                Change Password
+            </a>
+        @endif
+
+        <span class="access-role">{{ ucfirst($accessRole) }} mode</span>
+
+        <form action="{{ route('access.leave') }}" method="POST">
+            @csrf
+            <button type="submit" class="button secondary">Log Out</button>
+        </form>
+    </div>
+</header>
+
 
     @if(session('success'))
         <div class="alert success">{{ session('success') }}</div>
