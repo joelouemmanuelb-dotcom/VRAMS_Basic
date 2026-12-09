@@ -92,11 +92,43 @@ class AccessControlTest extends TestCase
         $this->post(route('attendance.clear'))->assertForbidden();
     }
 
+
+    public function test_guest_agreement_page_is_accessible(): void
+    {
+        $this->get(route('access.guest-agreement'))
+            ->assertOk()
+            ->assertSee('GUEST ACCESS')
+            ->assertSee('DATA PRIVACY AND CONFIDENTIALITY AGREEMENT')
+            ->assertSee('Agree and Continue');
+    }
+
+    public function test_guest_must_accept_agreement_before_access_is_granted(): void
+    {
+        $this->post(route('access.guest'), [
+            'agreement_accepted' => '1',
+        ])->assertRedirect(route('dashboard'));
+
+        $this->get(route('dashboard'))
+            ->assertOk()
+            ->assertSee('Guest mode');
+    }
+
+    public function test_guest_cannot_access_without_accepting_agreement(): void
+    {
+        $this->post(route('access.guest'))
+            ->assertSessionHasErrors('agreement_accepted');
+
+        $this->get(route('dashboard'))
+            ->assertRedirect(route('access.show'));
+    }
+
     public function test_guest_sees_only_the_five_allowed_member_columns_and_cannot_change_attendance(): void
     {
         $this->createMember();
 
-        $this->post(route('access.guest'))->assertRedirect(route('dashboard'));
+        $this->post(route('access.guest'), [
+            'agreement_accepted' => '1',
+        ])->assertRedirect(route('dashboard'));
 
         $this->get(route('dashboard'))
             ->assertOk()
@@ -118,6 +150,7 @@ class AccessControlTest extends TestCase
             'attendance_status' => 'present',
         ])->assertForbidden();
     }
+
 
     public function test_incorrect_security_code_does_not_grant_access(): void
     {

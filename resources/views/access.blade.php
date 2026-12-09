@@ -51,12 +51,13 @@
                 <button class="button primary" type="submit">Log In</button>
             </form>
 
-            <form class="access-card guest-access" action="{{ route('access.guest') }}" method="POST">
-                @csrf
+            <div class="access-card guest-access">
                 <h2>Guest Access</h2>
                 <p>Look up member names, membership status, room numbers, and remarks. View-only access.</p>
-                <button class="button secondary" type="submit">Log In as Guest</button>
-            </form>
+                <a class="button secondary" href="{{ route('access.guest-agreement') }}">
+                    Log In as Guest
+                </a>
+            </div>
         </div>
     </section>
 </main>

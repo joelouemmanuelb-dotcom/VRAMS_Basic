@@ -10,6 +10,8 @@ use App\Http\Controllers\ChangePasswordController;
 
 Route::get('/access', [AccessController::class, 'show'])->name('access.show');
 Route::post('/access/authenticate', [AccessController::class, 'authenticate'])->name('access.authenticate');
+Route::get('/access/guest-agreement', [AccessController::class, 'showGuestAgreement'])
+    ->name('access.guest-agreement');
 Route::post('/access/guest', [AccessController::class, 'guest'])->name('access.guest');
 Route::post('/access/leave', [AccessController::class, 'leave'])->name('access.leave');
 

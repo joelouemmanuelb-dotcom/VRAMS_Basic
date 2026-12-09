@@ -42,8 +42,21 @@ class AccessController extends Controller
         return redirect()->route('dashboard');
     }
 
+    public function showGuestAgreement(): View|RedirectResponse
+    {
+        if (in_array(session('vrams_access_role'), ['admin', 'staff', 'guest'], true)) {
+            return redirect()->route('dashboard');
+        }
+
+        return view('guest-agreement');
+    }
+
     public function guest(Request $request): RedirectResponse
     {
+        $request->validate([
+            'agreement_accepted' => ['required', 'accepted'],
+        ]);
+
         $request->session()->regenerate();
         $request->session()->put('vrams_access_role', 'guest');
 
