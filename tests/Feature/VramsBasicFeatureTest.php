@@ -179,6 +179,62 @@ class VramsBasicFeatureTest extends TestCase
         $this->assertSame(0, Member::count());
     }
 
+    public function test_required_headers_match_case_whitespace_periods_and_aliases(): void
+    {
+        $headerSets = [
+            ['NO', 'MEMBERID', 'NAME', 'STATUS', 'ROOM NO', 'REMARKS'],
+            ['no', 'memberid', 'name', 'status', 'room no', 'remarks'],
+            [' no. ', 'Member   ID', ' Name ', ' Status ', ' Room   No. ', ' Remarks '],
+            ['No / Record Number', 'Member ID', 'Name', 'Status', 'Room No', 'Remarks'],
+            ['No. / Record Number', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            ['Record Number', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+        ];
+
+        foreach ($headerSets as $headers) {
+            $response = $this->inspectWorkbook($this->makeWorkbook([
+                $headers,
+                [1, '000042', 'Member Name', 'MIGS', 'R1', 'Remark'],
+            ]));
+
+            $response->assertRedirect(route('dashboard'));
+            $preview = session('member_import_preview');
+            $this->assertIsArray($preview);
+            $this->assertTrue($preview['can_commit']);
+            $this->assertSame(1, $preview['total_records']);
+
+            $rows = $this->storedPreviewRows($preview['token']);
+            $this->assertCount(1, $rows);
+            $this->assertSame('000042', $rows[0]['record']['member_id']);
+            $this->assertSame('Member Name', $rows[0]['record']['name']);
+        }
+    }
+
+    public function test_duplicate_headers_after_normalization_are_rejected(): void
+    {
+        $response = $this->inspectWorkbook($this->makeWorkbook([
+            ['No.', 'no', 'MemberID', 'Name', 'Status', 'Room No.', 'Remarks'],
+            [1, 2, 'DUPLICATE-1', 'Member', 'MIGS', 'R1', 'Remark'],
+        ]));
+
+        $response->assertRedirect(route('dashboard'));
+        $this->assertSame([], session('member_import_discovery')['candidates']);
+        $this->assertStringContainsString(
+            'duplicate required header',
+            implode(' ', session('member_import_discovery')['worksheets'][0]['warnings']),
+        );
+    }
+
+    public function test_normalized_headers_import_member_id_without_changing_leading_zeros(): void
+    {
+        $response = $this->importWorkbook($this->makeWorkbook([
+            [' NO ', 'MEMBER   ID', 'name', 'STATUS', 'Room No', 'Remarks'],
+            [1, '000042', 'Member Name', 'MIGS', 'R1', 'Remark'],
+        ]));
+
+        $response->assertRedirect(route('dashboard'));
+        $this->assertSame('000042', Member::firstOrFail()->member_id);
+    }
+
     public function test_duplicate_header_worksheet_does_not_block_another_valid_candidate(): void
     {
         $response = $this->importWorkbook($this->makeWorkbookWithSheets([

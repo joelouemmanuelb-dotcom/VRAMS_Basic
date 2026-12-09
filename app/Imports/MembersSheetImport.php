@@ -71,7 +71,7 @@ class MembersSheetImport implements OnEachRow, WithColumnLimit, WithEvents, With
             foreach (self::HEADERS as $header) {
                 $coordinate = Coordinate::stringFromColumnIndex($this->columnIndexes[$header]).$this->headerRow;
                 $actualHeader = $worksheet->getCell($coordinate)->getValue();
-                if (! is_string($actualHeader) || trim($actualHeader) !== $header) {
+                if (! MemberImportHeaders::matches($actualHeader, $header)) {
                     throw ValidationException::withMessages([
                         'file' => 'The selected worksheet headers changed while the workbook was being read. Please inspect it again.',
                     ]);

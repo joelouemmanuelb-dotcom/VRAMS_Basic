@@ -181,8 +181,8 @@ class MemberWorkbookScanner
                 }
 
                 if ($reader->nodeType === XMLReader::END_ELEMENT && $reader->localName === 'si' && $reader->depth === $itemDepth) {
-                    $header = trim($text);
-                    if (in_array($header, self::HEADERS, true)) {
+                    $header = MemberImportHeaders::match($text);
+                    if ($header !== null) {
                         $headers[$index] = $header;
                     }
 
@@ -403,7 +403,7 @@ class MemberWorkbookScanner
             $hasContent = $value !== '';
             $header = $sharedStringHeaders[$sharedStringIndex] ?? null;
         } elseif ($type === 'inlineStr' || $type === 'str') {
-            $header = trim($text);
+            $header = MemberImportHeaders::match($text);
         } else {
             $header = null;
         }
@@ -412,7 +412,7 @@ class MemberWorkbookScanner
             $rowHasContent = true;
         }
 
-        if ($cell['formula'] || ! is_string($cell['reference']) || ! in_array($header, self::HEADERS, true)) {
+        if ($cell['formula'] || ! is_string($cell['reference']) || $header === null) {
             return;
         }
 
