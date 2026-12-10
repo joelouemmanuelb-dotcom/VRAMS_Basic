@@ -109,6 +109,12 @@ th { background: #f8fafc; color: #475569; font-size: 13px; }
 .attendance-button.selected.present { background: #dcfce7; border-color: #22c55e; color: #166534; }
 .attendance-button.selected.absent { background: #fee2e2; border-color: #ef4444; color: #991b1b; }
 .attendance-button:disabled { opacity: .6; cursor: wait; }
+.sync-indicator { margin: 8px 0; color: #64748b; font-size: 13px; }
+.attendance-conflict { width: min(92vw, 480px); border: 0; border-radius: 12px; padding: 24px; color: inherit; box-shadow: 0 20px 60px #0f172a55; }
+.attendance-conflict::backdrop { background: #0f172a88; }
+.attendance-conflict h2 { margin-top: 0; }
+.conflict-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+@media (max-width: 520px) { .conflict-actions { flex-direction: column-reverse; } .conflict-actions .button { width: 100%; } }
 
 nav[role="navigation"] { margin-top: 14px; }
 

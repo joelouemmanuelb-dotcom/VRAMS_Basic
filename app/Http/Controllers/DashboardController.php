@@ -11,6 +11,7 @@ use App\Services\MemberImportPreviewStore;
 use App\Services\MemberRegisterStateStore;
 use Illuminate\Http\Request;
 use Illuminate\Pagination\LengthAwarePaginator;
+use Illuminate\Support\Facades\DB;
 
 class DashboardController extends Controller
 {
@@ -25,6 +26,9 @@ class DashboardController extends Controller
         $role = $request->session()->get('vrams_access_role');
         $isAdmin = $role === 'admin';
         $canManageAttendance = in_array($role, ['admin', 'staff'], true);
+        $attendanceSyncCursor = $canManageAttendance
+            ? (int) (DB::table('attendance_changes')->max('id') ?? 0)
+            : null;
 
         if ($isAdmin) {
             $this->previewStore->cleanupExpired();
@@ -60,6 +64,7 @@ class DashboardController extends Controller
             $membersQuery->select(
                 'members.*',
                 'attendance_records.attendance_status',
+                'attendance_records.version as attendance_version',
             );
         } else {
             $membersQuery->select('members.*');
@@ -280,6 +285,7 @@ class DashboardController extends Controller
             'accessRole' => $role,
             'isAdmin' => $isAdmin,
             'canManageAttendance' => $canManageAttendance,
+            'attendanceSyncCursor' => $attendanceSyncCursor,
         ]);
     }
 

@@ -14,6 +14,7 @@ class AttendanceRecord extends Model
         'attendance_session_id',
         'member_id',
         'attendance_status',
+        'version',
     ];
 
     public function attendanceSession(): BelongsTo

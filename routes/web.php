@@ -22,6 +22,7 @@ Route::middleware('access:admin,staff,guest')->group(function () {
 });
 
 Route::middleware('access:admin,staff')->group(function () {
+    Route::get('/attendance/changes', [AttendanceController::class, 'changes'])->name('attendance.changes');
     Route::patch('/members/{member}/attendance', [AttendanceController::class, 'update'])->name('attendance.update');
 
     // Change Password

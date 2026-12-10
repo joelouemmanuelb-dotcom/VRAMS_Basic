@@ -442,7 +442,7 @@
                         @if(!$isGuest)
                         <td>
                             @if($activeSession)
-                                <div class="attendance-controls" data-member-id="{{ $member->id }}">
+                                <div class="attendance-controls" data-member-id="{{ $member->id }}" data-member-key="{{ $member->member_id }}" data-member-name="{{ $member->name }}" data-version="{{ $member->attendance_version ?? 0 }}">
                                     <button type="button" class="attendance-button {{ $member->attendance_status === 'present' ? 'selected present' : '' }}" data-status="present">Present</button>
                                     <button type="button" class="attendance-button {{ $member->attendance_status === 'absent' ? 'selected absent' : '' }}" data-status="absent">Absent</button>
                                 </div>
@@ -461,6 +461,19 @@
 
         {{ $members->links() }}
     </section>
+    @if($canManageAttendance && $activeSession)
+        <p class="sync-indicator" data-attendance-sync role="status" aria-live="polite" data-cursor="{{ $attendanceSyncCursor }}">Synced just now</p>
+        <dialog class="attendance-conflict" data-attendance-conflict data-session-id="{{ $activeSession->id }}" aria-labelledby="attendance-conflict-title">
+            <h2 id="attendance-conflict-title">Attendance changed on another device</h2>
+            <p data-conflict-member></p>
+            <p>The latest saved status is <strong data-conflict-latest></strong>. You tried to mark this member <strong data-conflict-attempted></strong>.</p>
+            <p>Review the latest status before confirming your correction. This prompt closes in <strong data-conflict-countdown>15</strong> seconds.</p>
+            <div class="conflict-actions">
+                <button type="button" class="button secondary" data-conflict-keep>Keep latest status</button>
+                <button type="button" class="button" data-conflict-confirm>Confirm my change</button>
+            </div>
+        </dialog>
+    @endif
 </main>
 </body>
 </html>

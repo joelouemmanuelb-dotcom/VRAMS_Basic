@@ -56,6 +56,8 @@ class AccessControlTest extends TestCase
 
         $this->patch(route('attendance.update', $member), [
             'attendance_status' => 'present',
+            'version' => 0,
+            'session_id' => $session->id,
         ])->assertOk()->assertJsonPath('attendance_status', 'present');
 
         $this->assertDatabaseHas('attendance_records', [
@@ -67,7 +69,7 @@ class AccessControlTest extends TestCase
 
     public function test_staff_code_allows_attendance_but_denies_admin_routes(): void
     {
-        AttendanceSession::create([
+        $session = AttendanceSession::create([
             'name' => 'Default Attendance Session',
             'is_active' => true,
         ]);
@@ -85,6 +87,8 @@ class AccessControlTest extends TestCase
 
         $this->patch(route('attendance.update', $member), [
             'attendance_status' => 'absent',
+            'version' => 0,
+            'session_id' => $session->id,
         ])->assertOk()->assertJsonPath('attendance_status', 'absent');
 
         $this->post(route('imports.inspect'))->assertForbidden();

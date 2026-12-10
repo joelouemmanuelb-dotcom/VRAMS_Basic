@@ -2581,6 +2581,7 @@ class VramsBasicFeatureTest extends TestCase
             'member_id' => $existingMember->id,
             'attendance_status' => 'present',
         ]);
+        $originalAttendanceRecord->refresh();
         $originalAttendanceAttributes = $originalAttendanceRecord->getAttributes();
         ksort($originalAttendanceAttributes);
 
@@ -2661,6 +2662,8 @@ class VramsBasicFeatureTest extends TestCase
 
         $response = $this->patchJson(route('attendance.update', $first), [
             'attendance_status' => 'present',
+            'version' => 0,
+            'session_id' => $this->activeSession->id,
         ]);
 
         $response->assertOk()->assertJson([
@@ -2677,6 +2680,8 @@ class VramsBasicFeatureTest extends TestCase
 
         $this->patchJson(route('attendance.update', $member), [
             'attendance_status' => 'unknown',
+            'version' => 0,
+            'session_id' => $this->activeSession->id,
         ])->assertUnprocessable();
     }
 
@@ -3001,6 +3006,8 @@ class VramsBasicFeatureTest extends TestCase
 
         $this->patch(route('attendance.update', $member), [
             'attendance_status' => 'absent',
+            'version' => 0,
+            'session_id' => $this->activeSession->id,
         ])->assertOk();
 
         $this->post(route('attendance.clear'), [
