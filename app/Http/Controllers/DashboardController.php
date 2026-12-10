@@ -8,6 +8,7 @@ use App\Models\AttendanceSession;
 use App\Models\Member;
 use App\Services\MemberImportOperationStore;
 use App\Services\MemberImportPreviewStore;
+use App\Services\MemberSearch;
 use App\Services\MemberRegisterStateStore;
 use Illuminate\Http\Request;
 use Illuminate\Pagination\LengthAwarePaginator;
@@ -19,6 +20,7 @@ class DashboardController extends Controller
         private MemberImportPreviewStore $previewStore,
         private MemberImportOperationStore $operationStore,
         private MemberRegisterStateStore $registerState,
+        private MemberSearch $memberSearch,
     ) {}
 
     public function index(Request $request)
@@ -70,14 +72,6 @@ class DashboardController extends Controller
             $membersQuery->select('members.*');
         }
 
-        if ($request->filled('search')) {
-            $search = trim($request->string('search')->toString());
-            $membersQuery->where(function ($query) use ($search) {
-                $query->whereRaw('LOWER(members.member_id) LIKE ?', ['%'.strtolower($search).'%'])
-                    ->orWhereRaw('LOWER(members.name) LIKE ?', ['%'.strtolower($search).'%']);
-            });
-        }
-
         if ($request->filled('status') && in_array($request->string('status')->toString(), ['MIGS', 'Non-MIGS'], true)) {
             $membersQuery->where('members.status', $request->string('status')->toString());
         }
@@ -98,6 +92,16 @@ class DashboardController extends Controller
             }
             if (isset($filters['attendance_status'])) {
                 $membersQuery->where('attendance_records.attendance_status', $filters['attendance_status']);
+            }
+        }
+
+        $search = trim($request->string('search')->toString());
+        if ($search !== '') {
+            $matchingIds = $this->memberSearch->matchingIds(clone $membersQuery, $search);
+            if ($matchingIds === []) {
+                $membersQuery->whereRaw('1 = 0');
+            } else {
+                $membersQuery->whereIntegerInRaw('members.id', $matchingIds);
             }
         }
 
